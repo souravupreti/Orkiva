@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   workflowSchema,
   getExecutionOrder,
-  conditionGroupSchemaRoot
+  conditionGroupSchemaRoot,
+  loopNodeConfigSchema,
+  connectorBlueprintSchema
 } from "../index.js";
 
 const validWorkflow = {
@@ -217,6 +219,94 @@ describe("conditionGroupSchemaRoot", () => {
         type: "rule",
         field: "trigger.__proto__",
         comparison: "EXISTS"
+      }).success,
+      false
+    );
+  });
+});
+
+describe("loopNodeConfigSchema (logic.loop)", () => {
+  it("accepts valid itemsPath and defaults itemAlias to 'item'", () => {
+    const parsed = loopNodeConfigSchema.parse({ itemsPath: "steps.http_1.body.rows" });
+    assert.deepEqual(parsed, {
+      itemsPath: "steps.http_1.body.rows",
+      itemAlias: "item"
+    });
+  });
+
+  it("rejects unsafe itemsPath and reserved itemAlias", () => {
+    assert.equal(loopNodeConfigSchema.safeParse({ itemsPath: "trigger.__proto__" }).success, false);
+    assert.equal(loopNodeConfigSchema.safeParse({ itemsPath: "trigger.rows", itemAlias: "loop" }).success, false);
+    assert.equal(loopNodeConfigSchema.safeParse({ itemsPath: "trigger.rows", itemAlias: "123bad" }).success, false);
+  });
+});
+
+describe("connectorBlueprintSchema (Admin Connector Registry)", () => {
+  const validBlueprint = {
+    slug: "google_sheets_read",
+    name: "Google Sheets Read",
+    description: "Reads rows from a spreadsheet range",
+    category: "action",
+    authType: "bearer",
+    inputFields: [
+      { key: "spreadsheetId", label: "Spreadsheet ID", type: "text", required: true },
+      { key: "range", label: "Range", type: "text", required: true, defaultValue: "Sheet1!A1:C20" }
+    ],
+    requestTemplate: {
+      method: "GET",
+      url: "https://sheets.googleapis.com/v4/spreadsheets/{{config.spreadsheetId}}/values/{{config.range}}",
+      headers: { Accept: "application/json" },
+      query: {}
+    },
+    responseTransform: "sheets_matrix_to_objects"
+  };
+
+  it("accepts a valid connector blueprint", () => {
+    assert.equal(connectorBlueprintSchema.safeParse(validBlueprint).success, true);
+  });
+
+  it("blocks SSRF/metadata/loopback URLs and unsafe headers", () => {
+    for (const badUrl of [
+      "file:///etc/passwd",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://metadata.google.internal/",
+      "http://localhost:3001/auth/me",
+      "http://127.0.0.1:6380/",
+      "http://192.168.1.1/admin"
+    ]) {
+      const res = connectorBlueprintSchema.safeParse({
+        ...validBlueprint,
+        requestTemplate: { ...validBlueprint.requestTemplate, url: badUrl }
+      });
+      assert.equal(res.success, false, `Expected blocked URL: ${badUrl}`);
+    }
+
+    // Blocked auth header & CRLF injection
+    assert.equal(
+      connectorBlueprintSchema.safeParse({
+        ...validBlueprint,
+        requestTemplate: {
+          ...validBlueprint.requestTemplate,
+          headers: { Authorization: "Bearer hard-coded" }
+        }
+      }).success,
+      false
+    );
+    assert.equal(
+      connectorBlueprintSchema.safeParse({
+        ...validBlueprint,
+        requestTemplate: {
+          ...validBlueprint.requestTemplate,
+          headers: { "X-Custom": "ok\r\nEvil: true" }
+        }
+      }).success,
+      false
+    );
+    // Duplicate input field keys
+    assert.equal(
+      connectorBlueprintSchema.safeParse({
+        ...validBlueprint,
+        inputFields: [validBlueprint.inputFields[0], validBlueprint.inputFields[0]]
       }).success,
       false
     );

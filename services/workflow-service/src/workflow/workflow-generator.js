@@ -7,6 +7,7 @@ import {
   DEFAULT_MODELS,
   invokeLlmProvider
 } from "../nodes/llm.node.js";
+import { listConnectors } from "../connectors/connector-service.js";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -41,60 +42,60 @@ const NODE_CONFIG_HINTS = {
     '{ "provider"?: "mock"|"smtp", "credentialId"?: "<uuid>", "to": "sales@example.com or {{trigger.body.email}}", "subject": "string", "body": "string" }',
   "action.llm":
     '{ "provider": "groq"|"openai"|"gemini"|"mock", "model"?: "string", "prompt": "string", "systemPrompt"?: "string", "temperature"?: 0.2, "maxTokens"?: 512 }',
+  "action.connector":
+    '{ "slug": "<connector_slug>", "credentialId"?: "<uuid>", "config": { "<field>": "value" } }',
   "logic.merge":
     '{ "mode": "wait_all"|"first_completed" }',
+  "logic.loop":
+    '{ "itemsPath": "steps.http_1.body.rows (or trigger.items)", "itemAlias"?: "item" } — runs connected downstream steps once per array item (max 50), exposing {{item.<field>}} and {{loop.index}}',
   "condition.if":
     '{ "condition": { "type": "group", "operator": "AND"|"OR", "conditions": [{ "type": "rule", "field": "trigger.body.score", "comparison": "EQUALS"|"NOT_EQUALS"|"GREATER_THAN"|"LESS_THAN"|"CONTAINS"|"EXISTS", "value": 10 }] } }'
 };
 
-export const buildGeneratorSystemPrompt = () => {
+export const GENERATOR_MAX_TOKENS = 900;
+
+export const formatConnectorCatalogSummary = (connectors = []) => {
+  if (!Array.isArray(connectors) || connectors.length === 0) {
+    return "";
+  }
+
+  const lines = connectors
+    .filter((c) => c && c.isActive !== false && c.slug)
+    .map((c) => {
+      const reqKeys = Array.isArray(c.inputFields)
+        ? c.inputFields.filter((f) => f?.required && f?.key).map((f) => f.key)
+        : [];
+      const reqLabel = reqKeys.length > 0 ? ` req:[${reqKeys.join(",")}]` : "";
+      return `  - ${c.slug} (${c.name})${reqLabel}`;
+    });
+
+  return lines.length > 0
+    ? ["Active connectors (use via action.connector):", ...lines].join("\n")
+    : "";
+};
+
+export const buildGeneratorSystemPrompt = (connectors = []) => {
   const catalogLines = getAllNodes().map((node) => {
     const hint = NODE_CONFIG_HINTS[node.type] ?? "{}";
-    return `- ${node.type} (${node.category}): ${node.description}. config: ${hint}`;
+    return `- ${node.type}: ${hint}`;
   });
+  const connectorSection = formatConnectorCatalogSummary(connectors);
 
   return [
-    "You are Orkiva's workflow generator. Convert the user's request into a single valid Orkiva workflow JSON draft.",
-    "Return JSON ONLY. Do NOT include markdown fences, prose, explanations, or comments.",
+    "Convert the user request into ONE valid Orkiva workflow JSON object. Output JSON ONLY (no markdown/prose).",
     "",
-    "Registered node types (use ONLY these exact types):",
+    "Nodes (use ONLY these exact types):",
     ...catalogLines,
+    ...(connectorSection ? ["", connectorSection] : []),
     "",
-    "Required JSON shape:",
-    JSON.stringify({
-      name: "Short workflow name (2-100 chars)",
-      description: "One-sentence summary (<= 500 chars)",
-      definition: {
-        schemaVersion: 1,
-        name: "Same short workflow name",
-        triggerNodeId: "trigger_1",
-        nodes: [
-          {
-            id: "trigger_1",
-            type: "trigger.manual",
-            name: "Manual Trigger",
-            config: {}
-          }
-        ],
-        edges: [
-          {
-            id: "edge_1",
-            source: "trigger_1",
-            target: "action_1"
-          }
-        ]
-      }
-    }),
+    'Shape: {"name":"...","description":"...","definition":{"schemaVersion":1,"name":"...","triggerNodeId":"t1","nodes":[{"id":"t1","type":"trigger.manual","name":"Start","config":{}}],"edges":[{"id":"e1","source":"t1","target":"a1"}]}}',
     "",
     "Rules:",
-    "- schemaVersion MUST be 1.",
-    "- Every node id must be unique and non-empty.",
-    "- triggerNodeId must match a node whose type starts with 'trigger.'.",
-    "- Only condition.if edges may set sourceHandle ('true' or 'false'), and condition.if edges MUST set sourceHandle.",
-    "- Graph must be a valid DAG with no cycles and no duplicate branch handles.",
-    "- Reference earlier outputs using {{trigger.body.field}} or {{steps.<nodeId>.<field>}}.",
-    "- NEVER include plaintext secrets, API keys, or fake credential UUIDs.",
-    "- Use valid 5-field cron expressions and valid IANA timezones (e.g. 'UTC', 'Asia/Kolkata') for trigger.schedule."
+    "- schemaVersion=1; unique node ids; triggerNodeId must start with 'trigger.'.",
+    "- condition.if edges MUST set sourceHandle ('true'|'false'); other nodes must NOT.",
+    "- Valid DAG (no cycles). Never invent secrets or credential UUIDs.",
+    "- Use {{trigger.body.field}}, {{steps.<nodeId>.<field>}}, and inside logic.loop use {{item.<field>}} / {{loop.index}}.",
+    "- For repeating over fetched rows, chain: trigger -> action.http_request (or action.connector) -> logic.loop -> action."
   ].join("\n");
 };
 
@@ -283,7 +284,8 @@ const buildMockDraft = (prompt) => {
   const lower = prompt.toLowerCase();
   const isSchedule = /\b(schedule|cron|daily|hourly|every day|every morning|every hour|weekly)\b/.test(lower);
   const isWebhook = /\b(webhook|incoming|form|submission|payload)\b/.test(lower);
-  const wantsHttp = /\b(http|api|crm|fetch|sync|post|webhook call)\b/.test(lower);
+  const wantsHttp = /\b(http|api|crm|fetch|sync|post|webhook call|sheet|rows)\b/.test(lower);
+  const wantsLoop = /\b(for each|each person|each row|each item|every row|loop|rows)\b/.test(lower);
   const wantsLlm = /\b(ai|llm|summar|classify|draft|groq|openai|gemini|gpt|llama)\b/.test(lower);
   const wantsEmail = /\b(email|mail|notify|send alert|inbox)\b/.test(lower);
 
@@ -334,11 +336,22 @@ const buildMockDraft = (prompt) => {
     });
   }
 
+  if (wantsLoop) {
+    pushAction("loop_1", "logic.loop", "Repeat for Each Item", {
+      itemsPath: wantsHttp ? "steps.http_1.body" : "trigger.items",
+      itemAlias: "item"
+    });
+  }
+
   if (wantsEmail) {
     pushAction("email_1", "action.send_email", "Send Email", {
-      to: "team@example.com",
+      to: wantsLoop ? "{{item.email}}" : "team@example.com",
       subject: "Orkiva Workflow Notification",
-      body: wantsLlm ? "{{steps.llm_1.text}}" : "Workflow triggered successfully."
+      body: wantsLlm
+        ? "{{steps.llm_1.text}}"
+        : wantsLoop
+          ? "Hello {{item.name}} (row #{{loop.index}})"
+          : "Workflow triggered successfully."
     });
   }
 
@@ -366,7 +379,11 @@ const buildMockDraft = (prompt) => {
 
 export const generateWorkflowDraft = async (
   rawInput,
-  { organizationId, llmCaller = invokeLlmProvider } = {}
+  {
+    organizationId,
+    llmCaller = invokeLlmProvider,
+    connectorLoader = () => listConnectors({ activeOnly: true })
+  } = {}
 ) => {
   const parsed = generateWorkflowInputSchema.safeParse(rawInput);
   if (!parsed.success) {
@@ -398,7 +415,9 @@ export const generateWorkflowDraft = async (
     );
   }
 
-  const systemPrompt = buildGeneratorSystemPrompt();
+  const activeConnectors =
+    provider === "mock" ? [] : await connectorLoader().catch(() => []);
+  const systemPrompt = buildGeneratorSystemPrompt(activeConnectors);
 
   const callModel = async (userPrompt) => {
     if (provider === "mock") {
@@ -418,7 +437,7 @@ export const generateWorkflowDraft = async (
         credentialId: input.credentialId,
         organizationId,
         temperature: 0.1,
-        maxTokens: 2048,
+        maxTokens: GENERATOR_MAX_TOKENS,
         timeoutMs: input.timeoutMs
       });
     } catch (error) {

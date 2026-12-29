@@ -163,7 +163,7 @@ describe("workflow-service API + BullMQ integration", () => {
     // Node catalog
     const nodes = await api("/nodes");
     assert.equal(nodes.status, 200);
-    assert.equal(nodes.body.count, 9);
+    assert.equal(nodes.body.count, 11);
 
     const secret = "whsec_int_test";
     const def = {

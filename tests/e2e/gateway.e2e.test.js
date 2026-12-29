@@ -173,7 +173,7 @@ describe("API Gateway end-to-end", () => {
 
     const nodes = await api("/api/nodes");
     assert.equal(nodes.status, 200);
-    assert.equal(nodes.body.count, 9);
+    assert.equal(nodes.body.count, 11);
 
     const wf = await api("/api/workflows", {
       method: "POST",

@@ -44,12 +44,14 @@ check("Node execution successful", executionResult.success);
 
 // Test 6: Get all registered nodes
 const nodes = getAllNodes();
-check("Node catalogue retrieved", nodes.length === 9);
+check("Node catalogue retrieved", nodes.length === 11);
 check("Webhook trigger registered", hasNode("trigger.webhook"));
 check("Schedule trigger registered", hasNode("trigger.schedule"));
 check("HTTP Request action registered", hasNode("action.http_request"));
 check("Send Email action registered", hasNode("action.send_email"));
 check("LLM action registered", hasNode("action.llm"));
+check("Connector action registered", hasNode("action.connector"));
+check("Loop logic node registered", hasNode("logic.loop"));
 check("Merge logic node registered", hasNode("logic.merge"));
 
 // Test 7: Reject duplicate registration

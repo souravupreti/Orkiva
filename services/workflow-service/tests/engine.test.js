@@ -41,8 +41,15 @@ import {
   generateWorkflowDraft,
   stripSecretsFromDefinition,
   editWorkflowWithAi,
+  formatConnectorCatalogSummary,
+  GENERATOR_MAX_TOKENS,
   WorkflowGenerationError
 } from "../src/workflow/workflow-generator.js";
+import {
+  connectorNode,
+  transformSheetsMatrixToObjects
+} from "../src/nodes/connector.node.js";
+import { authorizeOrganization } from "../src/middleware/authorize-organization.js";
 import {
   estimateLlmCostUsd,
   aggregateExecutionTelemetry
@@ -57,9 +64,9 @@ import {
 } from "../src/webhook/idempotency.js";
 
 describe("node-registry", () => {
-  it("registers all 9 built-in nodes", () => {
+  it("registers all 11 built-in nodes", () => {
     const types = getAllNodes().map((n) => n.type);
-    assert.equal(types.length, 9);
+    assert.equal(types.length, 11);
     for (const expected of [
       "trigger.manual",
       "trigger.webhook",
@@ -68,6 +75,8 @@ describe("node-registry", () => {
       "action.http_request",
       "action.send_email",
       "action.llm",
+      "action.connector",
+      "logic.loop",
       "logic.merge",
       "condition.if"
     ]) {
@@ -765,7 +774,7 @@ describe("action.llm", () => {
 });
 
 describe("workflow-generator (P3-2)", () => {
-  it("builds a grounded system prompt with all 9 registered nodes", () => {
+  it("builds a grounded system prompt with all 11 registered nodes", () => {
     const sys = buildGeneratorSystemPrompt();
     for (const type of [
       "trigger.manual",
@@ -775,6 +784,8 @@ describe("workflow-generator (P3-2)", () => {
       "action.http_request",
       "action.send_email",
       "action.llm",
+      "action.connector",
+      "logic.loop",
       "logic.merge",
       "condition.if"
     ]) {
@@ -1534,5 +1545,444 @@ describe("editWorkflowWithAi (in-builder refinement)", () => {
         ),
       (err) => err instanceof WorkflowGenerationError && err.statusCode === 422
     );
+  });
+});
+
+describe("logic.loop (For Each)", () => {
+  it("iterates over array items exposing item alias and loop.index to child steps", async () => {
+    const wf = {
+      schemaVersion: 1,
+      name: "Daily Row Emails",
+      triggerNodeId: "t1",
+      nodes: [
+        { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+        {
+          id: "loop1",
+          type: "logic.loop",
+          name: "For Each Row",
+          config: { itemsPath: "trigger.rows", itemAlias: "row" }
+        },
+        {
+          id: "mail1",
+          type: "action.send_email",
+          name: "Email Row",
+          config: {
+            provider: "mock",
+            to: "{{row.email}}",
+            subject: "Row #{{loop.index}}",
+            body: "Hi {{row.name}}"
+          }
+        }
+      ],
+      edges: [
+        { id: "e1", source: "t1", target: "loop1" },
+        { id: "e2", source: "loop1", target: "mail1" }
+      ]
+    };
+
+    const res = await executeWorkflow(wf, {
+      rows: [
+        { email: "a@example.com", name: "Alice" },
+        { email: "b@example.com", name: "Bob" },
+        { email: "c@example.com", name: "Carol" }
+      ]
+    });
+
+    assert.equal(res.status, "COMPLETED");
+    assert.equal(res.context.loop1.itemsCount, 3);
+    assert.equal(res.context.loop1.completedCount, 3);
+    assert.equal(res.context.loop1.itemAlias, "row");
+    assert.equal(res.context.loop1.results[0].outputs.mail1.to, "a@example.com");
+    assert.equal(res.context.loop1.results[0].outputs.mail1.subject, "Row #0");
+    assert.equal(res.context.loop1.results[2].outputs.mail1.to, "c@example.com");
+    assert.equal(res.context.loop1.results[2].outputs.mail1.body, "Hi Carol");
+  });
+
+  it("handles empty arrays cleanly with zero child runs", async () => {
+    const wf = {
+      schemaVersion: 1,
+      name: "Empty Loop",
+      triggerNodeId: "t1",
+      nodes: [
+        { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+        { id: "loop1", type: "logic.loop", name: "Loop", config: { itemsPath: "trigger.items" } },
+        { id: "log1", type: "action.log", name: "Log", config: { message: "{{item.id}}" } }
+      ],
+      edges: [
+        { id: "e1", source: "t1", target: "loop1" },
+        { id: "e2", source: "loop1", target: "log1" }
+      ]
+    };
+
+    const res = await executeWorkflow(wf, { items: [] });
+    assert.equal(res.status, "COMPLETED");
+    assert.equal(res.context.loop1.itemsCount, 0);
+    assert.equal(res.context.loop1.completedCount, 0);
+    assert.equal(res.executionLogs.some((l) => l.nodeId === "log1"), false);
+  });
+
+  it("rejects non-array itemsPath and enforces the 50-item safety cap", async () => {
+    const base = {
+      schemaVersion: 1,
+      name: "Loop Guards",
+      triggerNodeId: "t1",
+      nodes: [
+        { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+        { id: "loop1", type: "logic.loop", name: "Loop", config: { itemsPath: "trigger.items" } },
+        { id: "log1", type: "action.log", name: "Log", config: { message: "hi" } }
+      ],
+      edges: [
+        { id: "e1", source: "t1", target: "loop1" },
+        { id: "e2", source: "loop1", target: "log1" }
+      ]
+    };
+
+    const nonArray = await executeWorkflow(base, { items: "not-an-array" });
+    assert.equal(nonArray.status, "FAILED");
+    assert.match(nonArray.error, /must resolve to an array/);
+
+    const tooMany = await executeWorkflow(base, {
+      items: Array.from({ length: 51 }, (_, i) => ({ id: i }))
+    });
+    assert.equal(tooMany.status, "FAILED");
+    assert.match(tooMany.error, /maximum allowed items \(50\)/);
+  });
+
+  it("AI mock generator chains schedule -> http_request -> logic.loop -> send_email", async () => {
+    const draft = await generateWorkflowDraft({
+      prompt: "fetch 10 rows daily and email each person",
+      provider: "mock"
+    });
+    const types = draft.definition.nodes.map((n) => n.type);
+    assert.deepEqual(types, [
+      "trigger.schedule",
+      "action.http_request",
+      "logic.loop",
+      "action.send_email"
+    ]);
+  });
+});
+
+describe("Admin Connector Registry & action.connector (Phase 1)", () => {
+  it("transforms Google Sheets matrix values into objects safely", () => {
+    assert.deepEqual(
+      transformSheetsMatrixToObjects({
+        values: [
+          ["name", "email", "__proto__"],
+          ["Alice", "a@example.com", "evil"],
+          ["Bob"]
+        ]
+      }),
+      [
+        { name: "Alice", email: "a@example.com" },
+        { name: "Bob", email: "" }
+      ]
+    );
+    assert.deepEqual(transformSheetsMatrixToObjects({ values: [["only_header"]] }), []);
+    assert.deepEqual(transformSheetsMatrixToObjects({}), []);
+  });
+
+  it("executes action.connector with {{config.*}} + bearer auth + sheets_matrix_to_objects", async () => {
+    let capturedUrl;
+    let capturedHeaders;
+    const blueprint = {
+      slug: "google_sheets_read",
+      name: "Google Sheets Read",
+      isActive: true,
+      authType: "bearer",
+      inputFields: [
+        { key: "spreadsheetId", label: "Spreadsheet ID", required: true },
+        { key: "range", label: "Range", required: true, defaultValue: "Sheet1!A1:B10" }
+      ],
+      requestTemplate: {
+        method: "GET",
+        url: "https://sheets.googleapis.com/v4/spreadsheets/{{config.spreadsheetId}}/values/{{config.range}}",
+        headers: { Accept: "application/json" },
+        query: { valueRenderOption: "FORMATTED_VALUE" }
+      },
+      responseTransform: "sheets_matrix_to_objects"
+    };
+
+    const secretToken = "ya29.super_secret_oauth_token";
+    const result = await connectorNode.execute(
+      {
+        slug: "google_sheets_read",
+        credentialId: "11111111-1111-4111-8111-111111111111",
+        config: { spreadsheetId: "{{trigger.sheetId}}" },
+        timeoutMs: 5000
+      },
+      { trigger: { sheetId: "sheet_123" } },
+      {
+        organizationId: "22222222-2222-4222-8222-222222222222",
+        blueprintLoader: async () => blueprint,
+        credentialLoader: async () => ({ data: { accessToken: secretToken } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (url, init) => {
+          capturedUrl = url;
+          capturedHeaders = init.headers;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () =>
+              JSON.stringify({
+                values: [
+                  ["name", "email"],
+                  ["Priya", "priya@example.com"]
+                ]
+              })
+          };
+        }
+      }
+    );
+
+    assert.match(
+      capturedUrl,
+      /^https:\/\/sheets\.googleapis\.com\/v4\/spreadsheets\/sheet_123\/values\/Sheet1!A1:B10\?valueRenderOption=FORMATTED_VALUE$/
+    );
+    assert.equal(capturedHeaders.Authorization, `Bearer ${secretToken}`);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.body, [{ name: "Priya", email: "priya@example.com" }]);
+    assert.equal(JSON.stringify(result).includes(secretToken), false);
+  });
+
+  it("enforces OWNER/ADMIN RBAC guard for admin connector routes", async () => {
+    const { prisma } = await import("@orkiva/database");
+    const origFindUnique = prisma.organizationMember.findUnique;
+    const middleware = authorizeOrganization("OWNER", "ADMIN");
+
+    const invoke = (role) =>
+      new Promise((resolve) => {
+        prisma.organizationMember.findUnique = async () => ({ role });
+        const req = {
+          headers: { "x-organization-id": "22222222-2222-4222-8222-222222222222" },
+          user: { id: "11111111-1111-4111-8111-111111111111" }
+        };
+        const res = {
+          statusCode: 200,
+          status(code) {
+            this.statusCode = code;
+            return this;
+          },
+          json(body) {
+            resolve({ status: this.statusCode, body });
+          }
+        };
+        middleware(req, res, () => resolve({ status: 200, allowed: true }));
+      });
+
+    try {
+      assert.equal((await invoke("MEMBER")).status, 403);
+      assert.equal((await invoke("VIEWER")).status, 403);
+      assert.equal((await invoke("ADMIN")).allowed, true);
+      assert.equal((await invoke("OWNER")).allowed, true);
+    } finally {
+      prisma.organizationMember.findUnique = origFindUnique;
+    }
+  });
+
+  it("injects concise active connector summaries and enforces maxTokens: 900 in Groq generator", async () => {
+    const summary = formatConnectorCatalogSummary([
+      {
+        slug: "google_sheets_read",
+        name: "Google Sheets",
+        isActive: true,
+        inputFields: [{ key: "spreadsheetId", required: true }, { key: "note", required: false }]
+      },
+      { slug: "disabled_one", name: "Hidden", isActive: false, inputFields: [] }
+    ]);
+    assert.match(summary, /google_sheets_read \(Google Sheets\) req:\[spreadsheetId\]/);
+    assert.equal(summary.includes("disabled_one"), false);
+
+    let capturedMaxTokens;
+    let capturedSystemPrompt;
+    await generateWorkflowDraft(
+      {
+        prompt: "Read rows from Google Sheets",
+        provider: "groq",
+        credentialId: "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        organizationId: "22222222-2222-4222-8222-222222222222",
+        connectorLoader: async () => [
+          {
+            slug: "google_sheets_read",
+            name: "Google Sheets",
+            isActive: true,
+            inputFields: [{ key: "spreadsheetId", required: true }]
+          }
+        ],
+        llmCaller: async (args) => {
+          capturedMaxTokens = args.maxTokens;
+          capturedSystemPrompt = args.systemPrompt;
+          return {
+            provider: "groq",
+            model: "qwen/qwen3.8-27b",
+            text: JSON.stringify({
+              name: "Read Sheet",
+              definition: {
+                schemaVersion: 1,
+                name: "Read Sheet",
+                triggerNodeId: "t1",
+                nodes: [
+                  { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+                  {
+                    id: "c1",
+                    type: "action.connector",
+                    name: "Read Sheet",
+                    config: { slug: "google_sheets_read", config: { spreadsheetId: "abc" } }
+                  }
+                ],
+                edges: [{ id: "e1", source: "t1", target: "c1" }]
+              }
+            })
+          };
+        }
+      }
+    );
+
+    assert.equal(capturedMaxTokens, GENERATOR_MAX_TOKENS);
+    assert.equal(capturedMaxTokens, 900);
+    assert.match(capturedSystemPrompt, /google_sheets_read/);
+  });
+
+  it("builds valid ConnectorBlueprint payloads via Admin UI helpers", async () => {
+    const {
+      slugifyConnectorName,
+      kvRowsToObject,
+      buildConnectorPayload
+    } = await import("../../../apps/web/src/lib/workflow-ui.js");
+
+    assert.equal(slugifyConnectorName("Google Sheets Read!"), "google_sheets_read");
+    assert.deepEqual(
+      kvRowsToObject([
+        { key: "Accept", value: "application/json" },
+        { key: "   ", value: "ignored" }
+      ]),
+      { Accept: "application/json" }
+    );
+
+    const payload = buildConnectorPayload({
+      name: "My CRM Sync",
+      slug: "",
+      description: "Pushes a contact",
+      category: "action",
+      authType: "api_key",
+      isActive: true,
+      inputFields: [
+        { key: "count", label: "Count", type: "number", required: true, defaultValue: "10" },
+        { key: "active", label: "Active", type: "boolean", required: false, defaultValue: "true" }
+      ],
+      method: "POST",
+      url: "https://api.example.com/contacts",
+      headers: [{ key: "Accept", value: "application/json" }],
+      query: [],
+      bodyTemplate: '{"email":"{{config.email}}"}',
+      responseTransform: "json"
+    });
+
+    assert.equal(payload.slug, "my_crm_sync");
+    assert.equal(payload.inputFields[0].defaultValue, 10);
+    assert.equal(payload.inputFields[1].defaultValue, true);
+    assert.deepEqual(payload.requestTemplate.bodyTemplate, { email: "{{config.email}}" });
+
+    assert.throws(
+      () =>
+        buildConnectorPayload({
+          name: "Bad Body",
+          method: "POST",
+          url: "https://api.example.com",
+          bodyTemplate: "{not-json"
+        }),
+      /valid JSON/
+    );
+  });
+
+  it("seeds google-sheets-get-rows idempotently and produces outreach row objects with maxRows cap", async () => {
+    const {
+      GOOGLE_SHEETS_GET_ROWS_BLUEPRINT,
+      seedGoogleSheetsBlueprint
+    } = await import("../src/connectors/seed-google-sheets.js");
+
+    // 1. Idempotent upsert across repeated seed runs
+    const store = new Map();
+    const fakePrisma = {
+      connectorBlueprint: {
+        async upsert({ where, create, update }) {
+          if (store.has(where.slug)) {
+            const updated = { ...store.get(where.slug), ...update };
+            store.set(where.slug, updated);
+            return updated;
+          }
+          const created = { id: "bp-sheets-1", ...create };
+          store.set(where.slug, created);
+          return created;
+        }
+      }
+    };
+
+    const r1 = await seedGoogleSheetsBlueprint(fakePrisma);
+    const r2 = await seedGoogleSheetsBlueprint(fakePrisma);
+    assert.equal(store.size, 1);
+    assert.equal(r1.id, r2.id);
+    assert.equal(r2.slug, "google-sheets-get-rows");
+    assert.equal(r2.responseTransform, "sheets_matrix_to_objects");
+
+    // 2. Matrix-to-objects produces { name, email, company, role, shareLink } and respects maxRows
+    const rows = [
+      ["name", "email", "company", "role", "shareLink"],
+      ...Array.from({ length: 12 }, (_, i) => [
+        `Person ${i + 1}`,
+        `p${i + 1}@example.com`,
+        `Acme ${i + 1}`,
+        "Founder",
+        `https://example.com/share/${i + 1}`
+      ])
+    ];
+
+    let capturedUrl = "";
+    const fakeApiKey = "AIzaSy_fake_sheets_key";
+    const execRes = await connectorNode.execute(
+      {
+        slug: "google-sheets-get-rows",
+        credentialId: "11111111-1111-4111-8111-111111111111",
+        config: { spreadsheetId: "sheet_abc", maxRows: 10 },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: "22222222-2222-4222-8222-222222222222",
+        blueprintLoader: async () => GOOGLE_SHEETS_GET_ROWS_BLUEPRINT,
+        credentialLoader: async () => ({ data: { apiKey: fakeApiKey } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (url) => {
+          capturedUrl = url;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ values: rows })
+          };
+        }
+      }
+    );
+
+    assert.match(capturedUrl, /key=AIzaSy_fake_sheets_key/);
+    assert.equal(execRes.body.length, 10);
+    assert.deepEqual(execRes.body[0], {
+      name: "Person 1",
+      email: "p1@example.com",
+      company: "Acme 1",
+      role: "Founder",
+      shareLink: "https://example.com/share/1"
+    });
+    assert.equal(JSON.stringify(execRes).includes(fakeApiKey), false);
+
+    // 3. Concise Groq system prompt surfaces google-sheets-get-rows within budget
+    const summary = formatConnectorCatalogSummary([GOOGLE_SHEETS_GET_ROWS_BLUEPRINT]);
+    assert.match(summary, /google-sheets-get-rows/);
+    assert.match(summary, /req:\[spreadsheetId,range\]/);
+    const prompt = buildGeneratorSystemPrompt([GOOGLE_SHEETS_GET_ROWS_BLUEPRINT]);
+    assert.ok(prompt.length < 2600, `Prompt too large: ${prompt.length} chars`);
   });
 });

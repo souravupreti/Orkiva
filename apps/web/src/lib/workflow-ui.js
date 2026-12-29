@@ -29,6 +29,11 @@ export const FRIENDLY_NODE_META = {
     category: "Action",
     summary: "Send or fetch data from a web URL"
   },
+  "action.connector": {
+    label: "Connected App",
+    category: "Action",
+    summary: "Run an admin-configured app integration"
+  },
   "action.log": {
     label: "Save a Note",
     category: "Action",
@@ -43,6 +48,11 @@ export const FRIENDLY_NODE_META = {
     label: "Combine Paths",
     category: "Logic",
     summary: "Wait for parallel steps and join results"
+  },
+  "logic.loop": {
+    label: "Repeat for Each Item",
+    category: "Logic",
+    summary: "Run following steps once per item in a list"
   }
 };
 
@@ -150,6 +160,8 @@ export const getFriendlyStepSentence = (entry) => {
       return `Checked rule → took the ${output.result ? "Yes" : "No"} path`;
     case "logic.merge":
       return `Combined results from ${output.count ?? 0} step${output.count === 1 ? "" : "s"}`;
+    case "logic.loop":
+      return `Repeated steps for ${output.completedCount ?? 0} of ${output.itemsCount ?? 0} item${output.itemsCount === 1 ? "" : "s"}`;
     default:
       return `${meta.label} completed`;
   }
@@ -266,8 +278,99 @@ export const buildVariableChips = (nodes = [], currentNodeId = null) => {
         label: `${nodeName} Result`,
         token: `{{steps.${node.id}.merged}}`
       });
+    } else if (nodeType === "logic.loop") {
+      const alias = node.data?.config?.itemAlias || "item";
+      chips.push({ label: `Current ${alias}`, token: `{{${alias}.email}}` });
+      chips.push({ label: "Loop Index", token: "{{loop.index}}" });
     }
   }
 
   return chips;
+};
+
+// ===== Admin Connector Registry UI Helpers (Phase 2) =====
+
+export const slugifyConnectorName = (name = "") =>
+  String(name)
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+
+export const objectToKvRows = (obj) => {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return [];
+  }
+  return Object.entries(obj).map(([key, value]) => ({
+    key,
+    value: value === undefined || value === null ? "" : String(value)
+  }));
+};
+
+export const kvRowsToObject = (rows = []) => {
+  const result = {};
+  for (const row of rows) {
+    const key = String(row?.key ?? "").trim();
+    if (!key) continue;
+    result[key] = String(row?.value ?? "");
+  }
+  return result;
+};
+
+export const buildConnectorPayload = (form) => {
+  const slug = String(form.slug ?? "").trim() || slugifyConnectorName(form.name);
+  const name = String(form.name ?? "").trim();
+  const description = String(form.description ?? "").trim();
+
+  const inputFields = (form.inputFields || [])
+    .filter((f) => String(f?.key ?? "").trim() || String(f?.label ?? "").trim())
+    .map((f) => {
+      const field = {
+        key: String(f.key ?? "").trim(),
+        label: String(f.label ?? "").trim(),
+        type: f.type || "string",
+        required: Boolean(f.required)
+      };
+      if (f.defaultValue !== "" && f.defaultValue !== undefined) {
+        field.defaultValue =
+          field.type === "number" && !Number.isNaN(Number(f.defaultValue))
+            ? Number(f.defaultValue)
+            : field.type === "boolean"
+              ? f.defaultValue === true || f.defaultValue === "true"
+              : f.defaultValue;
+      }
+      if (String(f.placeholder ?? "").trim()) {
+        field.placeholder = String(f.placeholder).trim();
+      }
+      return field;
+    });
+
+  const requestTemplate = {
+    method: form.method || "GET",
+    url: String(form.url ?? "").trim(),
+    headers: kvRowsToObject(form.headers),
+    query: kvRowsToObject(form.query)
+  };
+
+  const rawBody = String(form.bodyTemplate ?? "").trim();
+  if (rawBody) {
+    try {
+      requestTemplate.bodyTemplate = JSON.parse(rawBody);
+    } catch {
+      throw new Error("Body template must be valid JSON (or leave blank).");
+    }
+  }
+
+  return {
+    slug,
+    name,
+    description,
+    category: form.category || "action",
+    authType: form.authType || "none",
+    isActive: Boolean(form.isActive),
+    inputFields,
+    requestTemplate,
+    responseTransform: form.responseTransform || "json"
+  };
 };

@@ -249,6 +249,14 @@ app.use(
   "/api/credentials",
   createServiceProxy(env.workflowServiceUrl, "/credentials")
 );
+app.use(
+  "/api/admin/connectors",
+  createServiceProxy(env.workflowServiceUrl, "/admin/connectors")
+);
+app.use(
+  "/api/connectors",
+  createServiceProxy(env.workflowServiceUrl, "/connectors")
+);
 
 // 404 handler for unknown routes
 app.use((req, res) => {

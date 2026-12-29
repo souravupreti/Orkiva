@@ -406,7 +406,8 @@ export const ModelName = {
   WorkflowVersion: 'WorkflowVersion',
   WorkflowSchedule: 'WorkflowSchedule',
   WorkflowExecution: 'WorkflowExecution',
-  WorkflowExecutionStep: 'WorkflowExecutionStep'
+  WorkflowExecutionStep: 'WorkflowExecutionStep',
+  ConnectorBlueprint: 'ConnectorBlueprint'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -422,7 +423,7 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
     omit: GlobalOmitOptions
   }
   meta: {
-    modelProps: "user" | "refreshToken" | "organization" | "credential" | "organizationMember" | "workflow" | "workflowVersion" | "workflowSchedule" | "workflowExecution" | "workflowExecutionStep"
+    modelProps: "user" | "refreshToken" | "organization" | "credential" | "organizationMember" | "workflow" | "workflowVersion" | "workflowSchedule" | "workflowExecution" | "workflowExecutionStep" | "connectorBlueprint"
     txIsolationLevel: TransactionIsolationLevel
   }
   model: {
@@ -1166,6 +1167,80 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
         }
       }
     }
+    ConnectorBlueprint: {
+      payload: Prisma.$ConnectorBlueprintPayload<ExtArgs>
+      fields: Prisma.ConnectorBlueprintFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.ConnectorBlueprintFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.ConnectorBlueprintFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>
+        }
+        findFirst: {
+          args: Prisma.ConnectorBlueprintFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.ConnectorBlueprintFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>
+        }
+        findMany: {
+          args: Prisma.ConnectorBlueprintFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>[]
+        }
+        create: {
+          args: Prisma.ConnectorBlueprintCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>
+        }
+        createMany: {
+          args: Prisma.ConnectorBlueprintCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.ConnectorBlueprintCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>[]
+        }
+        delete: {
+          args: Prisma.ConnectorBlueprintDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>
+        }
+        update: {
+          args: Prisma.ConnectorBlueprintUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>
+        }
+        deleteMany: {
+          args: Prisma.ConnectorBlueprintDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.ConnectorBlueprintUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.ConnectorBlueprintUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>[]
+        }
+        upsert: {
+          args: Prisma.ConnectorBlueprintUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$ConnectorBlueprintPayload>
+        }
+        aggregate: {
+          args: Prisma.ConnectorBlueprintAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateConnectorBlueprint>
+        }
+        groupBy: {
+          args: Prisma.ConnectorBlueprintGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.ConnectorBlueprintGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.ConnectorBlueprintCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.ConnectorBlueprintCountAggregateOutputType> | number
+        }
+      }
+    }
   }
 } & {
   other: {
@@ -1352,6 +1427,25 @@ export const WorkflowExecutionStepScalarFieldEnum = {
 } as const
 
 export type WorkflowExecutionStepScalarFieldEnum = (typeof WorkflowExecutionStepScalarFieldEnum)[keyof typeof WorkflowExecutionStepScalarFieldEnum]
+
+
+export const ConnectorBlueprintScalarFieldEnum = {
+  id: 'id',
+  slug: 'slug',
+  name: 'name',
+  description: 'description',
+  category: 'category',
+  authType: 'authType',
+  isActive: 'isActive',
+  inputFields: 'inputFields',
+  requestTemplate: 'requestTemplate',
+  responseTransform: 'responseTransform',
+  createdById: 'createdById',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ConnectorBlueprintScalarFieldEnum = (typeof ConnectorBlueprintScalarFieldEnum)[keyof typeof ConnectorBlueprintScalarFieldEnum]
 
 
 export const SortOrder = {
@@ -1687,6 +1781,7 @@ export type GlobalOmitConfig = {
   workflowSchedule?: Prisma.WorkflowScheduleOmit
   workflowExecution?: Prisma.WorkflowExecutionOmit
   workflowExecutionStep?: Prisma.WorkflowExecutionStepOmit
+  connectorBlueprint?: Prisma.ConnectorBlueprintOmit
 }
 
 /* Types for Logging */

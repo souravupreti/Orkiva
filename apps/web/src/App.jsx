@@ -8,6 +8,7 @@ import WorkflowBuilderPage from "./pages/WorkflowBuilderPage.jsx";
 import ExecutionsPage from "./pages/ExecutionsPage.jsx";
 import ExecutionDetailPage from "./pages/ExecutionDetailPage.jsx";
 import CredentialsPage from "./pages/CredentialsPage.jsx";
+import ConnectorsAdminPage from "./pages/ConnectorsAdminPage.jsx";
 import MembersPage from "./pages/MembersPage.jsx";
 
 function ProtectedRoute({ children }) {
@@ -40,6 +41,7 @@ export default function App() {
         <Route path="/executions" element={<ExecutionsPage />} />
         <Route path="/executions/:id" element={<ExecutionDetailPage />} />
         <Route path="/credentials" element={<CredentialsPage />} />
+        <Route path="/admin/connectors" element={<ConnectorsAdminPage />} />
         <Route path="/settings/members" element={<MembersPage />} />
       </Route>
 

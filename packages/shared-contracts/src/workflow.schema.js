@@ -3,6 +3,46 @@ import { z } from "zod";
 
 const VALID_NODE_TYPE_PATTERN = /^(trigger|action|condition|logic)(\.[a-z0-9_]+)?$/;
 
+export const MAX_LOOP_ITEMS = 50;
+
+const BLOCKED_LOOP_ALIASES = new Set([
+  "__proto__",
+  "prototype",
+  "constructor",
+  "loop",
+  "input",
+  "trigger",
+  "steps"
+]);
+
+export const loopNodeConfigSchema = z.object({
+  itemsPath: z
+    .string()
+    .trim()
+    .min(1, "itemsPath is required")
+    .max(200)
+    .refine(
+      (path) =>
+        path
+          .split(".")
+          .every(
+            (part) =>
+              part.length > 0 &&
+              part !== "__proto__" &&
+              part !== "prototype" &&
+              part !== "constructor"
+          ),
+      "Unsafe or invalid itemsPath"
+    ),
+  itemAlias: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "itemAlias must be a valid identifier")
+    .max(50)
+    .refine((alias) => !BLOCKED_LOOP_ALIASES.has(alias), "Reserved itemAlias is not allowed")
+    .default("item")
+});
+
 export const workflowNodePositionSchema = z.object({
   x: z.number().finite(),
   y: z.number().finite()

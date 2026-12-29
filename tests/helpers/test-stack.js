@@ -63,7 +63,8 @@ export const getDbCounts = async (prisma) => ({
   executionSteps: await prisma.workflowExecutionStep.count(),
   workflowSchedules: await prisma.workflowSchedule.count(),
   refreshTokens: await prisma.refreshToken.count(),
-  credentials: await prisma.credential.count()
+  credentials: await prisma.credential.count(),
+  connectorBlueprints: await prisma.connectorBlueprint.count()
 });
 
 export const assertDbCountsMatch = async (prisma, expected) => {

@@ -72,6 +72,7 @@ export default function WorkflowBuilderPage() {
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const [catalog, setCatalog] = useState([]);
   const [credentials, setCredentials] = useState([]);
+  const [connectors, setConnectors] = useState([]);
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -154,6 +155,15 @@ export default function WorkflowBuilderPage() {
     }
   }, []);
 
+  const loadConnectors = useCallback(async () => {
+    try {
+      const res = await apiRequest("/connectors");
+      setConnectors(res.data || []);
+    } catch {
+      setConnectors([]);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
@@ -171,12 +181,13 @@ export default function WorkflowBuilderPage() {
       setEdges(toFlowEdges(wf.definition?.edges, "simple"));
       setCatalog(nodesRes.nodes || []);
       loadCredentials();
+      loadConnectors();
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  }, [id, setNodes, setEdges, loadCredentials]);
+  }, [id, setNodes, setEdges, loadCredentials, loadConnectors]);
 
   useEffect(() => {
     load();
@@ -254,7 +265,11 @@ export default function WorkflowBuilderPage() {
                 ? { provider: "mock", prompt: "Summarize: {{trigger.body.message}}" }
                 : template.type === "logic.merge"
                   ? { mode: "wait_all" }
-                  : {}
+                  : template.type === "logic.loop"
+                    ? { itemsPath: "trigger.items", itemAlias: "item" }
+                    : template.type === "action.connector"
+                      ? { slug: "", config: {} }
+                      : {}
       }
     };
     setNodes((nds) => [...nds, newNode]);
@@ -728,6 +743,7 @@ export default function WorkflowBuilderPage() {
                     node={selectedNode}
                     chips={variableChips}
                     credentials={credentials}
+                    connectors={connectors}
                     canEdit={canEditWorkflows}
                     onUpdateConfig={updateSelectedNodeConfig}
                     onSwitchToDeveloper={() => setUiMode("developer")}

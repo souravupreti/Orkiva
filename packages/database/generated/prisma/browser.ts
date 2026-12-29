@@ -67,3 +67,8 @@ export type WorkflowExecution = Prisma.WorkflowExecutionModel
  * 
  */
 export type WorkflowExecutionStep = Prisma.WorkflowExecutionStepModel
+/**
+ * Model ConnectorBlueprint
+ * 
+ */
+export type ConnectorBlueprint = Prisma.ConnectorBlueprintModel

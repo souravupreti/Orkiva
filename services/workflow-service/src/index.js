@@ -14,6 +14,10 @@ import workflowRoutes from "./routes/workflow.routes.js";
 import executionRoutes from "./routes/execution.routes.js";
 import webhookRoutes from "./routes/webhook.routes.js";
 import credentialRoutes from "./routes/credential.routes.js";
+import adminConnectorRoutes from "./routes/admin-connector.routes.js";
+import { authenticate } from "./middleware/auth.middleware.js";
+import { authorizeOrganization } from "./middleware/authorize-organization.js";
+import { listConnectors } from "./connectors/connector-service.js";
 
 const app = express();
 
@@ -140,6 +144,26 @@ app.use("/workflows", workflowRoutes);
 app.use("/executions", executionRoutes);
 app.use("/webhooks", webhookRoutes);
 app.use("/credentials", credentialRoutes);
+app.use("/admin/connectors", adminConnectorRoutes);
+
+// Read-only active connector catalog for workflow builders (all org roles)
+app.get(
+  "/connectors",
+  authenticate,
+  authorizeOrganization("OWNER", "ADMIN", "MEMBER", "VIEWER"),
+  async (req, res, next) => {
+    try {
+      const connectors = await listConnectors({ activeOnly: true });
+      return res.status(200).json({
+        success: true,
+        count: connectors.length,
+        data: connectors
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 
 app.use((err, req, res, next) => {
   if (err?.type === "entity.parse.failed") {

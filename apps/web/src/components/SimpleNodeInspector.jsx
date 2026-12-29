@@ -48,6 +48,7 @@ export default function SimpleNodeInspector({
   node,
   chips,
   credentials,
+  connectors = [],
   canEdit,
   onUpdateConfig,
   onSwitchToDeveloper
@@ -349,6 +350,182 @@ export default function SimpleNodeInspector({
             />
           </div>
         )}
+      </div>
+    );
+  }
+
+  if (nodeType === "action.connector") {
+    const selectedSlug = config.slug || "";
+    const blueprint = connectors.find((c) => c.slug === selectedSlug) || null;
+    const fieldValues = config.config && typeof config.config === "object" ? config.config : {};
+    const fields = Array.isArray(blueprint?.inputFields) ? blueprint.inputFields : [];
+    const needsAuth = blueprint && blueprint.authType && blueprint.authType !== "none";
+
+    const updateFieldValue = (key, value) => {
+      patch({
+        config: {
+          ...fieldValues,
+          [key]: value
+        }
+      });
+    };
+
+    return (
+      <div className="stack">
+        <div className="muted" style={{ fontSize: 12 }}>
+          {blueprint?.description || meta.summary}
+        </div>
+        <div className="form-field">
+          <label htmlFor="simple-conn-slug">App Integration</label>
+          <select
+            id="simple-conn-slug"
+            disabled={!canEdit}
+            value={selectedSlug}
+            onChange={(e) => {
+              const nextSlug = e.target.value;
+              const nextBp = connectors.find((c) => c.slug === nextSlug);
+              const nextDefaults = {};
+              if (Array.isArray(nextBp?.inputFields)) {
+                for (const f of nextBp.inputFields) {
+                  if (f.defaultValue !== undefined) {
+                    nextDefaults[f.key] = f.defaultValue;
+                  }
+                }
+              }
+              patch({
+                slug: nextSlug,
+                config: nextDefaults,
+                credentialId: nextBp?.authType === "none" ? undefined : config.credentialId
+              });
+            }}
+          >
+            <option value="">Choose a connected app...</option>
+            {connectors.map((conn) => (
+              <option key={conn.id || conn.slug} value={conn.slug}>
+                {conn.name}
+              </option>
+            ))}
+          </select>
+          {connectors.length === 0 && (
+            <div className="muted" style={{ fontSize: 11 }}>
+              No active connectors yet. Admins can add them under <strong>Connectors</strong>.
+            </div>
+          )}
+        </div>
+
+        {needsAuth && (
+          <div className="form-field">
+            <label htmlFor="simple-conn-cred">Saved Account / Key</label>
+            <select
+              id="simple-conn-cred"
+              disabled={!canEdit}
+              value={config.credentialId || ""}
+              onChange={(e) => patch({ credentialId: e.target.value || undefined })}
+            >
+              <option value="">Choose saved key...</option>
+              {credentials.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.provider})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {fields.map((field) => {
+          const val = fieldValues[field.key] ?? "";
+          const fieldId = `simple-conn-field-${field.key}`;
+
+          if (field.type === "boolean") {
+            return (
+              <label key={field.key} className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input
+                  id={fieldId}
+                  type="checkbox"
+                  disabled={!canEdit}
+                  checked={Boolean(val)}
+                  onChange={(e) => updateFieldValue(field.key, e.target.checked)}
+                />
+                <span>
+                  {field.label}
+                  {field.required ? " *" : ""}
+                </span>
+              </label>
+            );
+          }
+
+          return (
+            <div key={field.key} className="form-field">
+              <label htmlFor={fieldId}>
+                {field.label}
+                {field.required ? " *" : ""}
+              </label>
+              <input
+                id={fieldId}
+                type={field.type === "number" ? "number" : "text"}
+                disabled={!canEdit}
+                value={val}
+                placeholder={field.placeholder || ""}
+                onChange={(e) =>
+                  updateFieldValue(
+                    field.key,
+                    field.type === "number" && e.target.value !== ""
+                      ? Number(e.target.value)
+                      : e.target.value
+                  )
+                }
+              />
+              {field.type !== "number" && (
+                <VariableChips
+                  chips={chips}
+                  disabled={!canEdit}
+                  onInsert={(token) => updateFieldValue(field.key, token)}
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  if (nodeType === "logic.loop") {
+    return (
+      <div className="stack">
+        <div className="muted" style={{ fontSize: 12 }}>
+          {meta.summary} (max 50 items per run).
+        </div>
+        <div className="form-field">
+          <label htmlFor="simple-loop-path">List source</label>
+          <input
+            id="simple-loop-path"
+            disabled={!canEdit}
+            value={config.itemsPath || ""}
+            onChange={(e) => patch({ itemsPath: e.target.value })}
+            placeholder="steps.http_1.data"
+          />
+          <VariableChips
+            chips={chips.filter((c) => !c.token.includes("loop.index"))}
+            disabled={!canEdit}
+            onInsert={(token) =>
+              patch({ itemsPath: token.replace(/^\{\{|\}\}$/g, "").trim() })
+            }
+          />
+        </div>
+        <div className="form-field">
+          <label htmlFor="simple-loop-alias">Item name</label>
+          <input
+            id="simple-loop-alias"
+            disabled={!canEdit}
+            value={config.itemAlias ?? "item"}
+            onChange={(e) => patch({ itemAlias: e.target.value || "item" })}
+            placeholder="item"
+          />
+          <div className="muted" style={{ fontSize: 11 }}>
+            Use <code>{`{{${config.itemAlias || "item"}.email}}`}</code> and{" "}
+            <code>{"{{loop.index}}"}</code> in following steps.
+          </div>
+        </div>
       </div>
     );
   }

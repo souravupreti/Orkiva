@@ -2,12 +2,13 @@ import "../registry/register-builtins.js";
 
 import {
   workflowSchema,
-  getExecutionOrder
+  getExecutionOrder,
+  MAX_LOOP_ITEMS
 } from "@orkiva/shared-contracts";
 
 import { getNode } from "../registry/node-registry.js";
 import { createExecutionContext, saveNodeOutput } from "./execution-context.js";
-import { resolveData } from "./data-mapper.js";
+import { resolveData, getValueByPath } from "./data-mapper.js";
 import { getNextEdges } from "./branch-selector.js";
 
 const MAX_STEPS = 100;
@@ -411,6 +412,292 @@ export const executeWorkflow = async (workflow, input = {}, runtime = {}) => {
       }
     };
 
+    const collectDownstreamNodes = (startNodeId) => {
+      const downstream = new Set();
+      const stack = outgoingEdges.get(startNodeId).map((e) => e.target);
+      while (stack.length > 0) {
+        const id = stack.pop();
+        if (downstream.has(id) || id === startNodeId) continue;
+        downstream.add(id);
+        for (const edge of outgoingEdges.get(id) ?? []) {
+          if (!downstream.has(edge.target)) {
+            stack.push(edge.target);
+          }
+        }
+      }
+      return downstream;
+    };
+
+    const runLoopNode = async (loopNode) => {
+      const startTime = Date.now();
+      const nodeDefinition = getNode("logic.loop");
+      const configResult = nodeDefinition.configSchema.safeParse(loopNode.config ?? {});
+
+      if (!configResult.success) {
+        const error = new Error(
+          `Invalid config for node ${loopNode.id}: ${configResult.error.message}`
+        );
+        await runtime.onStepStart?.({
+          nodeId: loopNode.id,
+          nodeType: loopNode.type,
+          attempt: 1,
+          input: sanitizeForStepLog(loopNode.config)
+        });
+        await runtime.onStepFail?.({
+          nodeId: loopNode.id,
+          nodeType: loopNode.type,
+          attempt: 1,
+          error: error.message,
+          durationMs: Date.now() - startTime
+        });
+        return {
+          ok: false,
+          node: loopNode,
+          nodeDefinition,
+          error,
+          log: {
+            nodeId: loopNode.id,
+            nodeType: loopNode.type,
+            status: "FAILED",
+            error: error.message
+          }
+        };
+      }
+
+      const { itemsPath, itemAlias } = configResult.data;
+
+      await runtime.onStepStart?.({
+        nodeId: loopNode.id,
+        nodeType: loopNode.type,
+        attempt: 1,
+        input: sanitizeForStepLog(configResult.data)
+      });
+
+      let items;
+      try {
+        items = getValueByPath(context, itemsPath);
+      } catch (err) {
+        const durationMs = Date.now() - startTime;
+        await runtime.onStepFail?.({
+          nodeId: loopNode.id,
+          nodeType: loopNode.type,
+          attempt: 1,
+          error: err.message,
+          durationMs
+        });
+        return {
+          ok: false,
+          node: loopNode,
+          nodeDefinition,
+          error: err,
+          log: {
+            nodeId: loopNode.id,
+            nodeType: loopNode.type,
+            status: "FAILED",
+            error: err.message
+          }
+        };
+      }
+
+      if (!Array.isArray(items)) {
+        const error = new Error(
+          `Loop itemsPath "${itemsPath}" must resolve to an array`
+        );
+        await runtime.onStepFail?.({
+          nodeId: loopNode.id,
+          nodeType: loopNode.type,
+          attempt: 1,
+          error: error.message,
+          durationMs: Date.now() - startTime
+        });
+        return {
+          ok: false,
+          node: loopNode,
+          nodeDefinition,
+          error,
+          log: {
+            nodeId: loopNode.id,
+            nodeType: loopNode.type,
+            status: "FAILED",
+            error: error.message
+          }
+        };
+      }
+
+      if (items.length > MAX_LOOP_ITEMS) {
+        const error = new Error(
+          `Loop exceeded maximum allowed items (${MAX_LOOP_ITEMS}); got ${items.length}`
+        );
+        await runtime.onStepFail?.({
+          nodeId: loopNode.id,
+          nodeType: loopNode.type,
+          attempt: 1,
+          error: error.message,
+          durationMs: Date.now() - startTime
+        });
+        return {
+          ok: false,
+          node: loopNode,
+          nodeDefinition,
+          error,
+          log: {
+            nodeId: loopNode.id,
+            nodeType: loopNode.type,
+            status: "FAILED",
+            error: error.message
+          }
+        };
+      }
+
+      const downstreamIds = collectDownstreamNodes(loopNode.id);
+      for (const childId of downstreamIds) {
+        nodeState.set(childId, "loop_owned");
+        for (const e of outgoingEdges.get(childId) ?? []) {
+          edgeState.set(e.id, "loop_owned");
+        }
+      }
+      for (const e of outgoingEdges.get(loopNode.id) ?? []) {
+        edgeState.set(e.id, "loop_owned");
+      }
+
+      const directChildren = (outgoingEdges.get(loopNode.id) ?? []).map(
+        (e) => e.target
+      );
+      const subNodes = validatedWorkflow.nodes.filter((n) => downstreamIds.has(n.id));
+      const subEdges = validatedWorkflow.edges.filter(
+        (e) => downstreamIds.has(e.source) && downstreamIds.has(e.target)
+      );
+      const subOrder =
+        subNodes.length > 0
+          ? getExecutionOrder({ nodes: subNodes, edges: subEdges }).executionOrder
+          : [];
+
+      const results = [];
+
+      for (let index = 0; index < items.length; index++) {
+        if (await runtime.isCancelled?.()) {
+          return { ok: false, cancelled: true, node: loopNode, nodeDefinition };
+        }
+
+        const childContext = {
+          ...context,
+          [itemAlias]: items[index],
+          loop: { index, total: items.length }
+        };
+
+        const activeIds = new Set(directChildren);
+        const skippedIds = new Set();
+        const iterOutputs = {};
+
+        for (const childId of subOrder) {
+          if (await runtime.isCancelled?.()) {
+            return { ok: false, cancelled: true, node: loopNode, nodeDefinition };
+          }
+
+          if (!activeIds.has(childId) || skippedIds.has(childId)) {
+            continue;
+          }
+
+          const childNode = nodeById.get(childId);
+          const childRes = await executeSingleNode({
+            node: childNode,
+            context: childContext,
+            runtime,
+            defaultTimeoutMs
+          });
+
+          if (childRes.cancelled) {
+            return { ok: false, cancelled: true, node: loopNode, nodeDefinition };
+          }
+
+          executionLogs.push({
+            ...childRes.log,
+            loopIndex: index
+          });
+
+          if (!childRes.ok) {
+            const durationMs = Date.now() - startTime;
+            await runtime.onStepFail?.({
+              nodeId: loopNode.id,
+              nodeType: loopNode.type,
+              attempt: 1,
+              error: childRes.error?.message || String(childRes.error),
+              durationMs
+            });
+            return {
+              ok: false,
+              node: loopNode,
+              nodeDefinition,
+              error: childRes.error,
+              log: {
+                nodeId: loopNode.id,
+                nodeType: loopNode.type,
+                status: "FAILED",
+                error: childRes.error?.message || String(childRes.error)
+              }
+            };
+          }
+
+          iterOutputs[childId] = childRes.output;
+
+          const childOutEdges = outgoingEdges.get(childId) ?? [];
+          if (childRes.nodeDefinition.category === "condition") {
+            const matched = getNextEdges(
+              validatedWorkflow,
+              childId,
+              childRes.output.result
+            );
+            const matchedIds = new Set(matched.map((e) => e.id));
+            for (const edge of childOutEdges) {
+              if (matchedIds.has(edge.id)) {
+                activeIds.add(edge.target);
+              } else {
+                skippedIds.add(edge.target);
+              }
+            }
+          } else {
+            for (const edge of childOutEdges) {
+              activeIds.add(edge.target);
+            }
+          }
+        }
+
+        results.push({ index, outputs: iterOutputs });
+      }
+
+      const loopOutput = {
+        itemsCount: items.length,
+        itemAlias,
+        completedCount: results.length,
+        results
+      };
+      const durationMs = Date.now() - startTime;
+
+      saveNodeOutput(context, loopNode.id, loopOutput);
+      await runtime.onStepComplete?.({
+        nodeId: loopNode.id,
+        nodeType: loopNode.type,
+        attempt: 1,
+        output: sanitizeForStepLog(loopOutput),
+        durationMs
+      });
+
+      return {
+        ok: true,
+        node: loopNode,
+        nodeDefinition,
+        output: loopOutput,
+        log: {
+          nodeId: loopNode.id,
+          nodeType: loopNode.type,
+          status: "SUCCESS",
+          attempt: 1,
+          durationMs,
+          output: loopOutput
+        }
+      };
+    };
+
     const launchAvailable = async () => {
       while (
         !firstError &&
@@ -436,13 +723,17 @@ export const executeWorkflow = async (workflow, input = {}, runtime = {}) => {
         const mergeParents =
           node.type === "logic.merge" ? getMergeParents(nodeId) : undefined;
 
-        const promise = executeSingleNode({
-          node,
-          context,
-          runtime,
-          defaultTimeoutMs,
-          mergeParents
-        }).then((result) => ({ nodeId, result }));
+        const promise = (
+          node.type === "logic.loop"
+            ? runLoopNode(node)
+            : executeSingleNode({
+                node,
+                context,
+                runtime,
+                defaultTimeoutMs,
+                mergeParents
+              })
+        ).then((result) => ({ nodeId, result }));
 
         inFlight.set(nodeId, promise);
       }
@@ -483,7 +774,7 @@ export const executeWorkflow = async (workflow, input = {}, runtime = {}) => {
               edgeState.set(edge.id, matchedIds.has(edge.id) ? "active" : "skipped");
             }
           }
-        } else {
+        } else if (settled.result.node.type !== "logic.loop") {
           for (const edge of outgoing) {
             edgeState.set(edge.id, "active");
           }

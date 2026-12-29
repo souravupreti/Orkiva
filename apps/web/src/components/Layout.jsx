@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 
 export default function Layout() {
-  const { user, organizations, activeOrg, role, switchOrg, createOrganization, logout } =
+  const { user, organizations, activeOrg, role, canManageOrg, switchOrg, createOrganization, logout } =
     useAuth();
   const location = useLocation();
   const isBuilder = /^\/workflows\/[^/]+$/.test(location.pathname);
@@ -72,6 +72,11 @@ export default function Layout() {
           <NavLink to="/credentials" className="nav-link">
             Credentials
           </NavLink>
+          {canManageOrg && (
+            <NavLink to="/admin/connectors" className="nav-link">
+              Connectors
+            </NavLink>
+          )}
           <NavLink to="/settings/members" className="nav-link">
             Org Members
           </NavLink>

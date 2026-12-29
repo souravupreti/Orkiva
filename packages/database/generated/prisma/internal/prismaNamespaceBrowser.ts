@@ -60,7 +60,8 @@ export const ModelName = {
   WorkflowVersion: 'WorkflowVersion',
   WorkflowSchedule: 'WorkflowSchedule',
   WorkflowExecution: 'WorkflowExecution',
-  WorkflowExecutionStep: 'WorkflowExecutionStep'
+  WorkflowExecutionStep: 'WorkflowExecutionStep',
+  ConnectorBlueprint: 'ConnectorBlueprint'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -226,6 +227,25 @@ export const WorkflowExecutionStepScalarFieldEnum = {
 } as const
 
 export type WorkflowExecutionStepScalarFieldEnum = (typeof WorkflowExecutionStepScalarFieldEnum)[keyof typeof WorkflowExecutionStepScalarFieldEnum]
+
+
+export const ConnectorBlueprintScalarFieldEnum = {
+  id: 'id',
+  slug: 'slug',
+  name: 'name',
+  description: 'description',
+  category: 'category',
+  authType: 'authType',
+  isActive: 'isActive',
+  inputFields: 'inputFields',
+  requestTemplate: 'requestTemplate',
+  responseTransform: 'responseTransform',
+  createdById: 'createdById',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type ConnectorBlueprintScalarFieldEnum = (typeof ConnectorBlueprintScalarFieldEnum)[keyof typeof ConnectorBlueprintScalarFieldEnum]
 
 
 export const SortOrder = {

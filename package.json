@@ -16,6 +16,7 @@
     "dev:worker": "node services/workflow-service/src/start-worker.js",
     "dev:web": "npm run dev --workspace=@orkiva/web",
     "build:web": "npm run build --workspace=@orkiva/web",
+    "seed:connectors": "node services/workflow-service/src/connectors/seed-google-sheets.js",
     "test": "npm run test:unit",
     "test:unit": "npm run test:unit --workspaces --if-present",
     "test:integration": "node --test --test-concurrency=1 services/auth-service/tests/auth-org.integration.test.js services/workflow-service/tests/workflow-queue.integration.test.js",

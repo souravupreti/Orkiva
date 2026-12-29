@@ -86,7 +86,13 @@ Default local ports:
 ```bash
 npm exec --workspace=@orkiva/database -- prisma migrate deploy
 npm exec --workspace=@orkiva/database -- prisma generate
+npm run seed:connectors   # Optional: idempotently seed Google Sheets – Get Rows
 ```
+
+#### Testing the Google Sheets Connector
+1. In **Credentials**, save either an OAuth2 token (`{ "accessToken": "<token>" }`) or an API key (`{ "apiKey": "<key>" }`, for read-only link-shared sheets).
+2. Use the **`google-sheets-get-rows`** connector (`trigger.schedule` at `0 9 * * *` `Asia/Kolkata` → `action.connector` → `logic.loop` → `action.send_email`).
+3. *Note:* Private SharePoint/OneDrive URLs must be exported or migrated to Google Sheets before connecting.
 
 ### 5. Run Services (5 terminals)
 ```bash

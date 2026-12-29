@@ -1,11 +1,12 @@
 
 import { z } from "zod";
 import { registerNode } from "./node-registry.js";
-import { conditionGroupSchemaRoot } from "@orkiva/shared-contracts";
+import { conditionGroupSchemaRoot, loopNodeConfigSchema } from "@orkiva/shared-contracts";
 import { evaluateConditionGroup } from "../engine/condition-group-evaluator.js";
 import { httpRequestNode } from "../nodes/http-request.node.js";
 import { sendEmailNode } from "../nodes/send-email.node.js";
 import { llmNode } from "../nodes/llm.node.js";
+import { connectorNode } from "../nodes/connector.node.js";
 import { validateScheduleConfig } from "../schedule/cron-validator.js";
 
 // Manual trigger
@@ -113,6 +114,30 @@ registerNode(sendEmailNode);
 
 // AI / LLM action
 registerNode(llmNode);
+
+// Generic admin-registered connector action
+registerNode(connectorNode);
+
+// For-Each loop logic node (executed by workflow-executor over connected downstream steps)
+registerNode({
+  type: "logic.loop",
+  category: "logic",
+  name: "Repeat for Each Item",
+  description: "Iterates over an array and executes downstream steps once per item",
+
+  configSchema: loopNodeConfigSchema,
+
+  async execute(config, context, runtime = {}) {
+    return (
+      runtime.loopSummary ?? {
+        itemsCount: 0,
+        itemAlias: config.itemAlias || "item",
+        completedCount: 0,
+        results: []
+      }
+    );
+  }
+});
 
 // Merge (fan-in) logic node
 registerNode({
