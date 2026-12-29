@@ -489,3 +489,287 @@ export const generateWorkflowDraft = async (
     lastErrors
   );
 };
+
+// ===== Edit Existing Workflow with AI =====
+
+const SECRET_CONFIG_KEYS = new Set([
+  "secret",
+  "password",
+  "pass",
+  "apikey",
+  "token",
+  "bearertoken",
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-webhook-secret",
+  "x-goog-api-key"
+]);
+
+export const stripSecretsFromDefinition = (value, depth = 0) => {
+  if (depth > 12 || value === null || value === undefined) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSecretsFromDefinition(item, depth + 1));
+  }
+
+  if (typeof value === "object") {
+    const clean = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (SECRET_CONFIG_KEYS.has(key.toLowerCase())) {
+        clean[key] = "[REDACTED]";
+      } else {
+        clean[key] = stripSecretsFromDefinition(val, depth + 1);
+      }
+    }
+    return clean;
+  }
+
+  return value;
+};
+
+export const editWorkflowInputSchema = z.object({
+  instruction: z
+    .string()
+    .trim()
+    .min(3, "Instruction must be at least 3 characters")
+    .max(1000, "Instruction must be at most 1000 characters"),
+  definition: z.record(z.string(), z.unknown()).optional(),
+  provider: z.enum(["groq", "openai", "gemini", "mock"]).optional(),
+  model: z.string().trim().min(1).max(100).optional(),
+  credentialId: z.string().regex(UUID_PATTERN, "Invalid credential ID format").optional(),
+  timeoutMs: z.number().int().min(500).max(30000).default(20000)
+});
+
+export const buildEditSystemPrompt = () => {
+  const catalogLines = getAllNodes().map((node) => {
+    const hint = NODE_CONFIG_HINTS[node.type] ?? "{}";
+    return `- ${node.type} (${node.category}): ${node.description}. config: ${hint}`;
+  });
+
+  return [
+    "You are Orkiva's workflow editor. Modify the provided Orkiva workflow definition according to the user's instruction.",
+    "Return JSON ONLY. Do NOT include markdown fences, prose, explanations, or comments.",
+    "",
+    "Registered node types (use ONLY these exact types):",
+    ...catalogLines,
+    "",
+    "Required JSON shape:",
+    JSON.stringify({
+      summary: "Concise 1-2 sentence summary of the edits made",
+      definition: {
+        schemaVersion: 1,
+        name: "Workflow name",
+        triggerNodeId: "trigger_1",
+        nodes: [],
+        edges: []
+      }
+    }),
+    "",
+    "Editing rules:",
+    "- Preserve existing node IDs, labels (name), positions (position), and credentialId references unless the user explicitly asks to change or remove them.",
+    "- Preserve '[REDACTED]' values on existing webhook secrets; NEVER invent plaintext secrets, API keys, or fake credential UUIDs.",
+    "- schemaVersion MUST be 1, node IDs must be unique, and triggerNodeId must reference a trigger node.",
+    "- Only condition.if edges may set sourceHandle ('true' or 'false'), and condition.if edges MUST set sourceHandle.",
+    "- Graph must be a valid DAG with no cycles and no duplicate branch handles.",
+    "- Reference earlier outputs using {{trigger.body.field}} or {{steps.<nodeId>.<field>}}."
+  ].join("\n");
+};
+
+const buildMockEditedWorkflow = (baseDefinition, instruction) => {
+  const nodes = Array.isArray(baseDefinition?.nodes) ? [...baseDefinition.nodes] : [];
+  const edges = Array.isArray(baseDefinition?.edges) ? [...baseDefinition.edges] : [];
+  const lastNode = nodes[nodes.length - 1];
+  const newId = "ai_note_1";
+  const uniqueId = nodes.some((n) => n.id === newId) ? `ai_note_${nodes.length + 1}` : newId;
+
+  nodes.push({
+    id: uniqueId,
+    type: "action.log",
+    name: "AI Edit Step",
+    config: { message: instruction.slice(0, 120) },
+    position: {
+      x: (lastNode?.position?.x ?? 180) + 240,
+      y: lastNode?.position?.y ?? 120
+    }
+  });
+
+  if (lastNode) {
+    const isCondition =
+      lastNode.type === "condition" || lastNode.type === "condition.if";
+    edges.push({
+      id: `edge_${edges.length + 1}_${uniqueId}`,
+      source: lastNode.id,
+      target: uniqueId,
+      ...(isCondition ? { sourceHandle: "true" } : {})
+    });
+  }
+
+  return JSON.stringify({
+    summary: `Added "${uniqueId}" (action.log) for instruction: ${instruction.slice(0, 80)}`,
+    definition: {
+      ...baseDefinition,
+      schemaVersion: 1,
+      nodes,
+      edges
+    }
+  });
+};
+
+export const editWorkflowWithAi = async (
+  rawInput,
+  { currentDefinition, organizationId, llmCaller = invokeLlmProvider } = {}
+) => {
+  const parsed = editWorkflowInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new WorkflowGenerationError(
+      400,
+      "Invalid AI edit request",
+      parsed.error.issues.map((issue) => ({
+        field: issue.path.join("."),
+        message: issue.message
+      }))
+    );
+  }
+
+  const input = parsed.data;
+  const provider = input.provider ?? "groq";
+  const model = input.model || DEFAULT_MODELS[provider];
+
+  if (provider !== "mock" && !input.credentialId) {
+    throw new WorkflowGenerationError(
+      400,
+      `credentialId is required for LLM provider "${provider}"`
+    );
+  }
+
+  if (provider !== "mock" && !organizationId) {
+    throw new WorkflowGenerationError(
+      400,
+      "Organization context is required to resolve LLM credential"
+    );
+  }
+
+  const baseDefinition = input.definition ?? currentDefinition;
+  if (!baseDefinition || typeof baseDefinition !== "object" || Array.isArray(baseDefinition)) {
+    throw new WorkflowGenerationError(400, "Current workflow definition is invalid");
+  }
+
+  const sanitizedCurrent = stripSecretsFromDefinition(baseDefinition);
+  const systemPrompt = buildEditSystemPrompt();
+
+  const callModel = async (userPrompt) => {
+    if (provider === "mock") {
+      return {
+        provider: "mock",
+        model,
+        text: buildMockEditedWorkflow(sanitizedCurrent, input.instruction)
+      };
+    }
+
+    try {
+      return await llmCaller({
+        provider,
+        model,
+        prompt: userPrompt,
+        systemPrompt,
+        credentialId: input.credentialId,
+        organizationId,
+        temperature: 0.1,
+        maxTokens: 3000,
+        timeoutMs: input.timeoutMs
+      });
+    } catch (error) {
+      const msg = error?.message || "AI workflow edit failed";
+      if (msg.startsWith("Credential not found in organization:")) {
+        throw new WorkflowGenerationError(404, "Credential not found");
+      }
+      if (msg.startsWith("credentialId is required") || msg.startsWith("Credential is missing")) {
+        throw new WorkflowGenerationError(400, msg);
+      }
+      if (msg.includes("timed out")) {
+        throw new WorkflowGenerationError(504, msg);
+      }
+      throw new WorkflowGenerationError(502, msg);
+    }
+  };
+
+  let lastRawText = "";
+  let lastErrors = [];
+
+  for (let attempt = 0; attempt <= MAX_REPAIR_ATTEMPTS; attempt++) {
+    const userPrompt =
+      attempt === 0
+        ? [
+            "Current workflow definition (secrets redacted):",
+            JSON.stringify(sanitizedCurrent, null, 2),
+            "",
+            `Edit instruction: ${input.instruction}`,
+            "",
+            "Return ONLY the JSON object { \"summary\": ..., \"definition\": ... }."
+          ].join("\n")
+        : [
+            "Current workflow definition (secrets redacted):",
+            JSON.stringify(sanitizedCurrent, null, 2),
+            "",
+            `Edit instruction: ${input.instruction}`,
+            "",
+            "Your previous output failed validation:",
+            ...lastErrors.map((e) => `- ${e.field}: ${e.message}`),
+            "",
+            "Previous invalid output:",
+            lastRawText.slice(0, 4000),
+            "",
+            "Fix ALL validation errors and return ONLY the corrected JSON object (no markdown fences)."
+          ].join("\n");
+
+    const response = await callModel(userPrompt);
+    lastRawText = response?.text ?? "";
+
+    let candidate;
+    try {
+      candidate = extractJsonObject(lastRawText);
+    } catch (parseError) {
+      lastErrors = [{ field: "json", message: parseError.message }];
+      continue;
+    }
+
+    const validation = validateGeneratedDraft({
+      name:
+        typeof candidate?.definition?.name === "string"
+          ? candidate.definition.name
+          : sanitizedCurrent.name,
+      description:
+        typeof candidate?.definition?.description === "string"
+          ? candidate.definition.description
+          : sanitizedCurrent.description,
+      definition: candidate?.definition
+    });
+
+    if (validation.ok) {
+      const summary =
+        typeof candidate?.summary === "string" && candidate.summary.trim()
+          ? candidate.summary.trim().slice(0, 500)
+          : "Workflow updated based on your instruction.";
+
+      return {
+        definition: validation.draft.definition,
+        summary,
+        provider: response?.provider || provider,
+        model: response?.model || model,
+        repaired: attempt > 0,
+        warnings: validation.warnings
+      };
+    }
+
+    lastErrors = validation.errors;
+  }
+
+  throw new WorkflowGenerationError(
+    422,
+    "Edited workflow failed validation after repair attempt",
+    lastErrors
+  );
+};

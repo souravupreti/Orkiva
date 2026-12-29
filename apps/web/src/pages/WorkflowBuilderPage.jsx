@@ -79,6 +79,79 @@ export default function WorkflowBuilderPage() {
   const [historyError, setHistoryError] = useState("");
   const [restoringVersionId, setRestoringVersionId] = useState(null);
 
+  // Edit with AI Modal
+  const [showAiEdit, setShowAiEdit] = useState(false);
+  const [aiInstruction, setAiInstruction] = useState("");
+  const [aiProvider, setAiProvider] = useState("groq");
+  const [aiCredentialId, setAiCredentialId] = useState("");
+  const [aiCredentials, setAiCredentials] = useState([]);
+  const [aiEditError, setAiEditError] = useState("");
+  const [aiEditing, setAiEditing] = useState(false);
+
+  const openAiEdit = async () => {
+    setAiEditError("");
+    setShowAiEdit(true);
+    try {
+      const res = await apiRequest("/credentials");
+      const list = res.data || [];
+      setAiCredentials(list);
+      const groqCred = list.find((c) => c.provider === "groq");
+      const anyLlmCred = list.find((c) =>
+        ["groq", "openai", "gemini"].includes(c.provider)
+      );
+      if (groqCred) {
+        setAiProvider("groq");
+        setAiCredentialId(groqCred.id);
+      } else if (anyLlmCred) {
+        setAiProvider(anyLlmCred.provider);
+        setAiCredentialId(anyLlmCred.id);
+      } else {
+        setAiProvider("mock");
+        setAiCredentialId("");
+      }
+    } catch {
+      setAiCredentials([]);
+    }
+  };
+
+  const handleAiEditSubmit = async (e) => {
+    e.preventDefault();
+    setAiEditError("");
+    setAiEditing(true);
+    try {
+      const body = {
+        instruction: aiInstruction,
+        definition: buildCurrentDefinition(),
+        provider: aiProvider
+      };
+      if (aiProvider !== "mock" && aiCredentialId) {
+        body.credentialId = aiCredentialId;
+      }
+
+      const res = await apiRequest(`/workflows/${id}/ai-edit`, {
+        method: "POST",
+        body
+      });
+
+      const nextDef = res.data.definition;
+      setTriggerNodeId(nextDef.triggerNodeId || "");
+      setNodes(toFlowNodes(nextDef.nodes, nextDef.triggerNodeId));
+      setEdges(toFlowEdges(nextDef.edges));
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setShowAiEdit(false);
+      setAiInstruction("");
+      setError("");
+      setMessage(
+        `${res.data.summary} — Review the changes on the canvas and click Save to persist (creates a new version).`
+      );
+    } catch (err) {
+      setAiEditError(err.message);
+    } finally {
+      setAiEditing(false);
+    }
+  };
+
   const openHistory = async () => {
     setShowHistory(true);
     setHistoryError("");
@@ -271,34 +344,36 @@ export default function WorkflowBuilderPage() {
     setSelectedEdgeId(null);
   };
 
+  const buildCurrentDefinition = () => ({
+    schemaVersion: 1,
+    name,
+    description: description || undefined,
+    triggerNodeId,
+    nodes: nodes.map((n) => ({
+      id: n.id,
+      type: n.data.nodeType,
+      name: n.data.name,
+      config: n.data.config || {},
+      position: {
+        x: Math.round(n.position.x * 100) / 100,
+        y: Math.round(n.position.y * 100) / 100
+      }
+    })),
+    edges: edges.map((e) => {
+      const edgeObj = { id: e.id, source: e.source, target: e.target };
+      if (e.data?.sourceHandle) {
+        edgeObj.sourceHandle = e.data.sourceHandle;
+      }
+      return edgeObj;
+    })
+  });
+
   const handleSave = async () => {
     setError("");
     setMessage("");
     setSaving(true);
     try {
-      const definition = {
-        schemaVersion: 1,
-        name,
-        description: description || undefined,
-        triggerNodeId,
-        nodes: nodes.map((n) => ({
-          id: n.id,
-          type: n.data.nodeType,
-          name: n.data.name,
-          config: n.data.config || {},
-          position: {
-            x: Math.round(n.position.x * 100) / 100,
-            y: Math.round(n.position.y * 100) / 100
-          }
-        })),
-        edges: edges.map((e) => {
-          const edgeObj = { id: e.id, source: e.source, target: e.target };
-          if (e.data?.sourceHandle) {
-            edgeObj.sourceHandle = e.data.sourceHandle;
-          }
-          return edgeObj;
-        })
-      };
+      const definition = buildCurrentDefinition();
 
       await apiRequest(`/workflows/${id}`, {
         method: "PUT",
@@ -386,6 +461,11 @@ export default function WorkflowBuilderPage() {
         </div>
 
         <div className="row">
+          {canEditWorkflows && (
+            <button type="button" className="btn" onClick={openAiEdit}>
+              Edit with AI
+            </button>
+          )}
           <button type="button" className="btn" onClick={openHistory}>
             History
           </button>
@@ -577,6 +657,89 @@ export default function WorkflowBuilderPage() {
           )}
         </div>
       </div>
+
+      {showAiEdit && (
+        <div className="modal-backdrop" onClick={() => setShowAiEdit(false)}>
+          <div className="modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>Edit Workflow with AI</h3>
+            <p className="muted" style={{ fontSize: 12, marginTop: 0 }}>
+              Describe how to modify the current canvas. Existing node IDs and{" "}
+              <code>credentialId</code> references are preserved unless you ask to change them.
+            </p>
+            {aiEditError && <div className="alert alert-error">{aiEditError}</div>}
+            <form onSubmit={handleAiEditSubmit} className="stack">
+              <div className="form-field">
+                <label htmlFor="ai-edit-instruction">Instruction</label>
+                <textarea
+                  id="ai-edit-instruction"
+                  required
+                  minLength={3}
+                  maxLength={1000}
+                  rows={4}
+                  value={aiInstruction}
+                  onChange={(e) => setAiInstruction(e.target.value)}
+                  placeholder="Add an IF Condition after Summarize and Classify to send email only for HIGH priority..."
+                />
+              </div>
+              <div className="row" style={{ gap: 12 }}>
+                <div className="form-field" style={{ flex: 1 }}>
+                  <label htmlFor="ai-edit-provider">Provider</label>
+                  <select
+                    id="ai-edit-provider"
+                    value={aiProvider}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setAiProvider(next);
+                      if (next === "mock") {
+                        setAiCredentialId("");
+                      } else {
+                        const match = aiCredentials.find((c) => c.provider === next);
+                        if (match) setAiCredentialId(match.id);
+                      }
+                    }}
+                  >
+                    <option value="groq">groq (qwen/qwen3.8-27b)</option>
+                    <option value="openai">openai (GPT-4o mini)</option>
+                    <option value="gemini">gemini (2.5 Flash)</option>
+                    <option value="mock">mock (offline preview)</option>
+                  </select>
+                </div>
+                {aiProvider !== "mock" && (
+                  <div className="form-field" style={{ flex: 1 }}>
+                    <label htmlFor="ai-edit-cred">Credential</label>
+                    <select
+                      id="ai-edit-cred"
+                      required
+                      value={aiCredentialId}
+                      onChange={(e) => setAiCredentialId(e.target.value)}
+                    >
+                      <option value="">Select a credential...</option>
+                      {aiCredentials.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.provider})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+              <div className="row" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowAiEdit(false)}
+                  disabled={aiEditing}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={aiEditing}>
+                  {aiEditing ? "Applying..." : "Apply Changes"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {showHistory && (
         <div className="modal-backdrop" onClick={() => setShowHistory(false)}>

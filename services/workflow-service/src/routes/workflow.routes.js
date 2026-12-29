@@ -23,6 +23,7 @@ import {
 import { validateScheduleConfig } from "../schedule/cron-validator.js";
 import {
   generateWorkflowDraft,
+  editWorkflowWithAi,
   WorkflowGenerationError
 } from "../workflow/workflow-generator.js";
 
@@ -421,6 +422,49 @@ router.post(
         }
       });
     } catch (error) {
+      next(error);
+    }
+  }
+);
+
+// POST /workflows/:id/ai-edit — return a validated edited preview (never auto-saves)
+router.post(
+  "/:id/ai-edit",
+  authenticate,
+  authorizeOrganization("OWNER", "ADMIN", "MEMBER"),
+  validateUuidParam,
+  async (req, res, next) => {
+    try {
+      const workflow = await getWorkflowById({
+        id: req.params.id,
+        organizationId: req.organizationId
+      });
+
+      if (!workflow) {
+        return res.status(404).json({
+          success: false,
+          message: "Workflow not found"
+        });
+      }
+
+      const result = await editWorkflowWithAi(req.body ?? {}, {
+        currentDefinition: workflow.definition,
+        organizationId: req.organizationId
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "AI workflow edit preview ready",
+        data: result
+      });
+    } catch (error) {
+      if (error instanceof WorkflowGenerationError) {
+        return res.status(error.statusCode).json({
+          success: false,
+          message: error.message,
+          ...(error.errors ? { errors: error.errors } : {})
+        });
+      }
       next(error);
     }
   }

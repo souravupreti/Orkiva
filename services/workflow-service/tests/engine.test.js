@@ -39,6 +39,8 @@ import {
   buildGeneratorSystemPrompt,
   extractJsonObject,
   generateWorkflowDraft,
+  stripSecretsFromDefinition,
+  editWorkflowWithAi,
   WorkflowGenerationError
 } from "../src/workflow/workflow-generator.js";
 import {
@@ -1398,5 +1400,139 @@ describe("action.send_email SMTP provider (P3-6)", () => {
     } finally {
       prisma.credential.findFirst = origFindFirst;
     }
+  });
+});
+
+describe("editWorkflowWithAi (in-builder refinement)", () => {
+  const existingCredId = "33333333-3333-4333-8333-333333333333";
+  const baseDef = {
+    schemaVersion: 1,
+    name: "Lead Intake",
+    triggerNodeId: "wh1",
+    nodes: [
+      {
+        id: "wh1",
+        type: "trigger.webhook",
+        name: "Webhook",
+        config: { secret: "whsec_live_never_send_to_llm" }
+      },
+      {
+        id: "llm1",
+        type: "action.llm",
+        name: "Summarize",
+        config: {
+          provider: "groq",
+          credentialId: existingCredId,
+          prompt: "Summarize: {{trigger.body.message}}"
+        }
+      }
+    ],
+    edges: [{ id: "e1", source: "wh1", target: "llm1" }]
+  };
+
+  it("strips inline secrets while preserving credentialId references", () => {
+    const clean = stripSecretsFromDefinition({
+      ...baseDef,
+      nodes: [
+        baseDef.nodes[0],
+        {
+          ...baseDef.nodes[1],
+          config: { ...baseDef.nodes[1].config, apiKey: "gsk_leak", pass: "pw123" }
+        }
+      ]
+    });
+    assert.equal(clean.nodes[0].config.secret, "[REDACTED]");
+    assert.equal(clean.nodes[1].config.apiKey, "[REDACTED]");
+    assert.equal(clean.nodes[1].config.pass, "[REDACTED]");
+    assert.equal(clean.nodes[1].config.credentialId, existingCredId);
+    // Original object untouched
+    assert.equal(baseDef.nodes[0].config.secret, "whsec_live_never_send_to_llm");
+  });
+
+  it("returns validated edited definition + summary, preserving credentialId and redacting secrets from prompt", async () => {
+    let sentPrompt = "";
+    const result = await editWorkflowWithAi(
+      {
+        instruction: "Add a log step after Summarize",
+        definition: baseDef,
+        provider: "groq",
+        credentialId: "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        organizationId: "22222222-2222-4222-8222-222222222222",
+        llmCaller: async ({ prompt }) => {
+          sentPrompt = prompt;
+          return {
+            provider: "groq",
+            model: "qwen/qwen3.8-27b",
+            text: JSON.stringify({
+              summary: "Added a log step after Summarize.",
+              definition: {
+                schemaVersion: 1,
+                name: "Lead Intake",
+                triggerNodeId: "wh1",
+                nodes: [
+                  {
+                    id: "wh1",
+                    type: "trigger.webhook",
+                    name: "Webhook",
+                    config: { secret: "[REDACTED]" }
+                  },
+                  baseDef.nodes[1],
+                  {
+                    id: "log1",
+                    type: "action.log",
+                    name: "Log Summary",
+                    config: { message: "{{steps.llm1.text}}" }
+                  }
+                ],
+                edges: [
+                  { id: "e1", source: "wh1", target: "llm1" },
+                  { id: "e2", source: "llm1", target: "log1" }
+                ]
+              }
+            })
+          };
+        }
+      }
+    );
+
+    assert.equal(sentPrompt.includes("whsec_live_never_send_to_llm"), false, "Inline secret leaked to LLM prompt!");
+    assert.match(sentPrompt, /\[REDACTED\]/);
+    assert.equal(result.summary, "Added a log step after Summarize.");
+    assert.equal(result.definition.nodes.length, 3);
+    assert.equal(result.definition.nodes[1].config.credentialId, existingCredId);
+  });
+
+  it("rejects invalid/cyclic DAG returned by LLM with 422", async () => {
+    await assert.rejects(
+      () =>
+        editWorkflowWithAi(
+          {
+            instruction: "Loop back to webhook",
+            definition: baseDef,
+            provider: "groq",
+            credentialId: "11111111-1111-4111-8111-111111111111"
+          },
+          {
+            organizationId: "22222222-2222-4222-8222-222222222222",
+            llmCaller: async () => ({
+              provider: "groq",
+              model: "qwen/qwen3.8-27b",
+              text: JSON.stringify({
+                summary: "Created a loop",
+                definition: {
+                  ...baseDef,
+                  edges: [
+                    { id: "e1", source: "wh1", target: "llm1" },
+                    { id: "e2", source: "llm1", target: "wh1" }
+                  ]
+                }
+              })
+            })
+          }
+        ),
+      (err) => err instanceof WorkflowGenerationError && err.statusCode === 422
+    );
   });
 });

@@ -1396,4 +1396,101 @@ describe("workflow-service API + BullMQ integration", () => {
     );
     assert.match(afterRollback.body.data[0].description, /Rolled back to v1/);
   });
+
+  it("POST /workflows/:id/ai-edit returns preview without mutating DB and enforces RBAC/org scoping", async () => {
+    const owner = await prisma.user.create({
+      data: { name: "AI Edit Owner", email: `aie-owner-${suffix}@orkiva.test`, passwordHash: "x" }
+    });
+    const viewer = await prisma.user.create({
+      data: { name: "AI Edit Viewer", email: `aie-viewer-${suffix}@orkiva.test`, passwordHash: "x" }
+    });
+    const other = await prisma.user.create({
+      data: { name: "AI Edit Other", email: `aie-other-${suffix}@orkiva.test`, passwordHash: "x" }
+    });
+    createdUserIds.push(owner.id, viewer.id, other.id);
+
+    const org = await prisma.organization.create({
+      data: {
+        name: "AI Edit Org",
+        slug: `aie-org-${suffix}`,
+        members: {
+          create: [
+            { userId: owner.id, role: "OWNER" },
+            { userId: viewer.id, role: "VIEWER" }
+          ]
+        }
+      }
+    });
+    const otherOrg = await prisma.organization.create({
+      data: {
+        name: "AI Edit Other Org",
+        slug: `aie-other-${suffix}`,
+        members: { create: [{ userId: other.id, role: "OWNER" }] }
+      }
+    });
+    createdOrgIds.push(org.id, otherOrg.id);
+
+    const tOwner = signToken(owner.id);
+    const tViewer = signToken(viewer.id);
+    const tOther = signToken(other.id);
+
+    const created = await api("/workflows", {
+      method: "POST",
+      token: tOwner,
+      orgId: org.id,
+      body: {
+        name: "Editable Flow",
+        definition: {
+          schemaVersion: 1,
+          name: "Editable Flow",
+          triggerNodeId: "t1",
+          nodes: [
+            { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+            { id: "a1", type: "action.log", name: "Log 1", config: { message: "hi" } }
+          ],
+          edges: [{ id: "e1", source: "t1", target: "a1" }]
+        }
+      }
+    });
+    assert.equal(created.status, 201);
+    const wfId = created.body.data.id;
+
+    // VIEWER -> 403
+    assert.equal(
+      (await api(`/workflows/${wfId}/ai-edit`, {
+        method: "POST",
+        token: tViewer,
+        orgId: org.id,
+        body: { instruction: "Add a log step", provider: "mock" }
+      })).status,
+      403
+    );
+
+    // Cross-org -> 404
+    assert.equal(
+      (await api(`/workflows/${wfId}/ai-edit`, {
+        method: "POST",
+        token: tOther,
+        orgId: otherOrg.id,
+        body: { instruction: "Add a log step", provider: "mock" }
+      })).status,
+      404
+    );
+
+    // OWNER gets preview without mutating saved workflow or creating a new version
+    const editRes = await api(`/workflows/${wfId}/ai-edit`, {
+      method: "POST",
+      token: tOwner,
+      orgId: org.id,
+      body: { instruction: "Add a final audit log step", provider: "mock" }
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.body.data.definition.nodes.length, 3);
+    assert.ok(editRes.body.data.summary.length > 0);
+
+    const saved = await api(`/workflows/${wfId}`, { token: tOwner, orgId: org.id });
+    assert.equal(saved.body.data.definition.nodes.length, 2, "DB workflow must not be overwritten");
+    const versions = await api(`/workflows/${wfId}/versions`, { token: tOwner, orgId: org.id });
+    assert.equal(versions.body.count, 1, "No new WorkflowVersion until user saves");
+  });
 });
