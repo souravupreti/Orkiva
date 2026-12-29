@@ -1,0 +1,1402 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import "../src/registry/register-builtins.js";
+import {
+  getAllNodes,
+  hasNode,
+  getNode,
+  registerNode
+} from "../src/registry/node-registry.js";
+import { evaluateCondition } from "../src/engine/condition-evaluator.js";
+import { evaluateConditionGroup } from "../src/engine/condition-group-evaluator.js";
+import { resolveData } from "../src/engine/data-mapper.js";
+import {
+  interpolateTemplate,
+  interpolateObject
+} from "../src/engine/template-interpolator.js";
+import {
+  createExecutionContext,
+  saveNodeOutput
+} from "../src/engine/execution-context.js";
+import {
+  executeWorkflow,
+  sanitizeForStepLog
+} from "../src/engine/workflow-executor.js";
+import { assertSafeHttpUrl } from "../src/nodes/http-request.node.js";
+import {
+  parseEncryptionKey,
+  encryptSecretObject,
+  decryptSecretObject
+} from "../src/security/credentials-crypto.js";
+import {
+  isValidTimezone,
+  validateScheduleConfig
+} from "../src/schedule/cron-validator.js";
+import { llmNode } from "../src/nodes/llm.node.js";
+import { sendEmailNode } from "../src/nodes/send-email.node.js";
+import {
+  buildGeneratorSystemPrompt,
+  extractJsonObject,
+  generateWorkflowDraft,
+  WorkflowGenerationError
+} from "../src/workflow/workflow-generator.js";
+import {
+  estimateLlmCostUsd,
+  aggregateExecutionTelemetry
+} from "../src/engine/telemetry.js";
+import {
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+  extractIdempotencyKey,
+  buildIdempotencyRedisKey,
+  claimIdempotencyKey,
+  finalizeIdempotencyKey,
+  releaseIdempotencyKey
+} from "../src/webhook/idempotency.js";
+
+describe("node-registry", () => {
+  it("registers all 9 built-in nodes", () => {
+    const types = getAllNodes().map((n) => n.type);
+    assert.equal(types.length, 9);
+    for (const expected of [
+      "trigger.manual",
+      "trigger.webhook",
+      "trigger.schedule",
+      "action.log",
+      "action.http_request",
+      "action.send_email",
+      "action.llm",
+      "logic.merge",
+      "condition.if"
+    ]) {
+      assert.equal(hasNode(expected), true, `Missing node: ${expected}`);
+    }
+  });
+
+  it("rejects duplicate node registrations", () => {
+    assert.throws(() => registerNode(getNode("action.log")), /already registered/);
+  });
+});
+
+describe("condition-evaluator & condition-group-evaluator", () => {
+  const ctx = {
+    trigger: { name: "Rahul", amount: 6500, tags: ["vip", "new"], city: "Delhi" }
+  };
+
+  it("evaluates comparisons and nested AND/OR groups", () => {
+    assert.equal(
+      evaluateCondition({ field: "trigger.amount", operator: "GREATER_THAN", value: 5000 }, ctx),
+      true
+    );
+    assert.equal(
+      evaluateCondition({ field: "trigger.tags", operator: "CONTAINS", value: "vip" }, ctx),
+      true
+    );
+    assert.equal(
+      evaluateCondition({ field: "trigger.email", operator: "EXISTS" }, ctx),
+      false
+    );
+    assert.equal(
+      evaluateConditionGroup(
+        {
+          type: "group",
+          operator: "AND",
+          conditions: [
+            { type: "rule", field: "trigger.city", comparison: "EQUALS", value: "Delhi" },
+            {
+              type: "group",
+              operator: "OR",
+              conditions: [
+                { type: "rule", field: "trigger.amount", comparison: "GREATER_THAN", value: 10000 },
+                { type: "rule", field: "trigger.name", comparison: "CONTAINS", value: "Rah" }
+              ]
+            }
+          ]
+        },
+        ctx
+      ),
+      true
+    );
+  });
+
+  it("rejects mismatched ordering types, NaN, and unsafe paths", () => {
+    assert.throws(
+      () => evaluateCondition({ field: "trigger.city", operator: "GREATER_THAN", value: 10 }, ctx),
+      /two numbers or two strings/
+    );
+    assert.throws(
+      () => evaluateCondition({ field: "trigger.amount", operator: "LESS_THAN", value: NaN }, ctx),
+      /two numbers or two strings/
+    );
+    assert.throws(
+      () => evaluateCondition({ field: "trigger.__proto__", operator: "EXISTS" }, ctx),
+      /Unsafe/
+    );
+  });
+});
+
+describe("data-mapper (exact-match expressions)", () => {
+  const ctx = {
+    trigger: { user: { name: "Priya", score: 99 } },
+    llm1: { text: "Hello from LLM" }
+  };
+
+  it("resolves exact-match expressions, steps alias, and preserves types", () => {
+    assert.equal(resolveData("{{trigger.user.score}}", ctx), 99);
+    assert.equal(resolveData("{{steps.llm1.text}}", ctx), "Hello from LLM");
+    assert.deepEqual(
+      resolveData({ name: "{{trigger.user.name}}", static: true }, ctx),
+      { name: "Priya", static: true }
+    );
+  });
+
+  it("rejects missing paths, empty paths, and unsafe keys", () => {
+    assert.throws(() => resolveData("{{trigger.user.missing}}", ctx), /Data not found/);
+    assert.throws(() => resolveData("{{steps.__proto__}}", ctx), /Invalid data path/);
+    assert.throws(() => resolveData("{{   }}", ctx), /Invalid data path/);
+    assert.throws(() => resolveData("{{trigger.constructor}}", ctx), /Invalid data path/);
+    assert.throws(
+      () => resolveData(JSON.parse('{"__proto__":"bad"}'), ctx),
+      /Invalid data key/
+    );
+  });
+});
+
+describe("template-interpolator", () => {
+  const ctx = {
+    input: { name: "Ananya" },
+    trigger: { body: { email: "ananya@example.com" } },
+    node1: { data: { id: "ord_123" } }
+  };
+
+  it("interpolates inline paths, steps alias, and replaces missing values with empty string", () => {
+    assert.equal(
+      interpolateTemplate(
+        "Hi {{input.name}}, {{trigger.body.email}}, {{steps.node1.data.id}}, {{trigger.body.none}}",
+        ctx
+      ),
+      "Hi Ananya, ananya@example.com, ord_123, "
+    );
+    assert.deepEqual(
+      interpolateObject({ subject: "Order {{steps.node1.data.id}}" }, ctx),
+      { subject: "Order ord_123" }
+    );
+  });
+
+  it("blocks prototype-pollution keys in paths and objects", () => {
+    assert.throws(() => interpolateTemplate("{{__proto__.x}}", ctx), /Unsafe template path/);
+    assert.throws(() => interpolateTemplate("{{trigger.constructor}}", ctx), /Unsafe template path/);
+    assert.throws(() => interpolateTemplate("{{a.prototype.b}}", ctx), /Unsafe template path/);
+    assert.throws(
+      () => interpolateObject(JSON.parse('{"__proto__":"bad"}'), ctx),
+      /Unsafe object key/
+    );
+  });
+});
+
+describe("execution-context", () => {
+  it("isolates contexts and blocks reserved node IDs", () => {
+    const c1 = createExecutionContext({ x: 1 });
+    const c2 = createExecutionContext({ x: 2 });
+    saveNodeOutput(c1, "step-1", { ok: true });
+    assert.equal(c1["step-1"].ok, true);
+    assert.equal(c2["step-1"], undefined);
+
+    for (const bad of ["input", "trigger", "__proto__", "prototype", "constructor"]) {
+      assert.throws(() => saveNodeOutput(c1, bad, {}), /Reserved node ID/);
+    }
+  });
+});
+
+describe("SSRF guard (assertSafeHttpUrl)", () => {
+  it("blocks non-http schemes, metadata hosts, loopback, and private IPs when dev flag is false", async () => {
+    const output = await new Promise((resolve, reject) => {
+      const child = spawn(
+        "node",
+        [
+          "--input-type=module",
+          "-e",
+          `
+          import assert from "node:assert/strict";
+          import { assertSafeHttpUrl } from "file:///c:/Orkiva/services/workflow-service/src/nodes/http-request.node.js";
+          for (const url of [
+            "file:///etc/passwd",
+            "ftp://example.com/a",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://127.0.0.1:8080/",
+            "http://localhost:3001/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://[::1]:8080/"
+          ]) {
+            await assert.rejects(() => assertSafeHttpUrl(url));
+          }
+          const ok = await assertSafeHttpUrl("https://93.184.216.34/webhook");
+          assert.equal(ok.protocol, "https:");
+          console.log("SSRF_UNIT_OK");
+          `
+        ],
+        {
+          cwd: "c:/Orkiva",
+          env: { ...process.env, ALLOW_PRIVATE_WEBHOOK_TARGETS: "false" },
+          stdio: ["ignore", "pipe", "pipe"]
+        }
+      );
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.stderr.on("data", (d) => (err += d.toString()));
+      child.on("exit", (code) => {
+        if (code === 0) resolve(out);
+        else reject(new Error(`SSRF check failed (${code}): ${err}`));
+      });
+    });
+    assert.ok(output.includes("SSRF_UNIT_OK"));
+  });
+
+  it("always blocks metadata IP even in current process", async () => {
+    await assert.rejects(
+      () => assertSafeHttpUrl("http://169.254.169.254/latest/meta-data/"),
+      /Blocked metadata host/
+    );
+  });
+});
+
+describe("workflow-executor", () => {
+  const wf = {
+    schemaVersion: 1,
+    name: "VIP Check",
+    triggerNodeId: "t1",
+    nodes: [
+      { id: "t1", type: "trigger.manual", name: "Trigger", config: {} },
+      {
+        id: "c1",
+        type: "condition.if",
+        name: "Is VIP",
+        config: {
+          condition: {
+            type: "rule",
+            field: "trigger.amount",
+            comparison: "GREATER_THAN",
+            value: 5000
+          }
+        }
+      },
+      { id: "a_vip", type: "action.log", name: "VIP", config: { message: "{{trigger.name}}" } },
+      { id: "a_reg", type: "action.log", name: "Regular", config: { message: "Regular" } }
+    ],
+    edges: [
+      { id: "e1", source: "t1", target: "c1" },
+      { id: "e2", source: "c1", sourceHandle: "true", target: "a_vip" },
+      { id: "e3", source: "c1", sourceHandle: "false", target: "a_reg" }
+    ]
+  };
+
+  it("executes TRUE and FALSE branches with dynamic mapping", async () => {
+    const t = await executeWorkflow(wf, { name: "Rahul", amount: 6500 });
+    assert.equal(t.status, "COMPLETED");
+    assert.equal(t.executionLogs[2].nodeId, "a_vip");
+    assert.equal(t.executionLogs[2].output.message, "Rahul");
+
+    const f = await executeWorkflow(wf, { name: "Amit", amount: 1000 });
+    assert.equal(f.status, "COMPLETED");
+    assert.equal(f.executionLogs[2].nodeId, "a_reg");
+  });
+
+  it("fails cleanly for unregistered nodes and missing data", async () => {
+    const unknown = {
+      ...wf,
+      nodes: wf.nodes.map((n) => (n.id === "a_vip" ? { ...n, type: "action.unknown" } : n))
+    };
+    const r1 = await executeWorkflow(unknown, { name: "Rahul", amount: 6500 });
+    assert.equal(r1.status, "FAILED");
+    assert.match(r1.error, /Node type not registered/);
+
+    const missing = {
+      ...wf,
+      nodes: wf.nodes.map((n) =>
+        n.id === "a_vip" ? { ...n, config: { message: "{{trigger.missing}}" } } : n
+      )
+    };
+    const r2 = await executeWorkflow(missing, { name: "Rahul", amount: 6500 });
+    assert.equal(r2.status, "FAILED");
+    assert.match(r2.error, /Data not found/);
+  });
+});
+
+describe("credentials-crypto (AES-256-GCM)", () => {
+  const hexKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  it("parses valid 64-char hex and 32-byte base64 keys and rejects invalid keys", () => {
+    assert.equal(parseEncryptionKey(hexKey).length, 32);
+    const b64Key = Buffer.from(hexKey, "hex").toString("base64");
+    assert.equal(parseEncryptionKey(b64Key).length, 32);
+    assert.throws(() => parseEncryptionKey(""));
+    assert.throws(() => parseEncryptionKey("too-short"));
+  });
+
+  it("round-trips secrets with unique IVs per encryption", () => {
+    const payload = { token: "sk_live_secret_123", nested: { ok: true } };
+    const e1 = encryptSecretObject(payload, hexKey);
+    const e2 = encryptSecretObject(payload, hexKey);
+    assert.notEqual(e1.iv, e2.iv);
+    assert.notEqual(e1.encryptedData, e2.encryptedData);
+    assert.equal(e1.keyVersion, 1);
+    assert.deepEqual(decryptSecretObject(e1, hexKey), payload);
+    assert.deepEqual(decryptSecretObject(e2, hexKey), payload);
+  });
+
+  it("rejects tampered ciphertext or authTag", () => {
+    const enc = encryptSecretObject({ secret: "abc" }, hexKey);
+    const badCipher = Buffer.from(enc.encryptedData, "base64");
+    badCipher[0] ^= 0xff;
+    assert.throws(() =>
+      decryptSecretObject({ ...enc, encryptedData: badCipher.toString("base64") }, hexKey)
+    );
+
+    const badTag = Buffer.from(enc.authTag, "base64");
+    badTag[0] ^= 0xff;
+    assert.throws(() =>
+      decryptSecretObject({ ...enc, authTag: badTag.toString("base64") }, hexKey)
+    );
+  });
+});
+
+describe("executor hooks, retries, timeouts, cancellation & redaction", () => {
+  it("redacts sensitive keys in step logs", () => {
+    const clean = sanitizeForStepLog({
+      secret: "abc",
+      headers: { Authorization: "Bearer xyz", "x-ok": "yes" },
+      nested: { apiKey: "123", name: "safe" }
+    });
+    assert.equal(clean.secret, "[REDACTED]");
+    assert.equal(clean.headers.Authorization, "[REDACTED]");
+    assert.equal(clean.headers["x-ok"], "yes");
+    assert.equal(clean.nested.apiKey, "[REDACTED]");
+    assert.equal(clean.nested.name, "safe");
+  });
+
+  it("retries a flaky node and calls lifecycle hooks", async () => {
+    const { z } = await import("zod");
+    let calls = 0;
+    const flakyType = "action.p23_flaky_test";
+    if (!hasNode(flakyType)) {
+      registerNode({
+        type: flakyType,
+        category: "action",
+        name: "Flaky Test Node",
+        configSchema: z.object({}),
+        async execute() {
+          calls++;
+          if (calls === 1) throw new Error("transient glitch");
+          return { recovered: true };
+        }
+      });
+    }
+
+    const events = [];
+    const res = await executeWorkflow(
+      {
+        schemaVersion: 1,
+        name: "Retry Test",
+        triggerNodeId: "t1",
+        nodes: [
+          { id: "t1", type: "trigger.manual", name: "T", config: {} },
+          { id: "f1", type: flakyType, name: "F", config: { maxRetries: 1 } }
+        ],
+        edges: [{ id: "e1", source: "t1", target: "f1" }]
+      },
+      {},
+      {
+        onStepStart: (e) => events.push(`start:${e.nodeId}:${e.attempt}`),
+        onStepFail: (e) => events.push(`fail:${e.nodeId}:${e.attempt}`),
+        onStepComplete: (e) => events.push(`done:${e.nodeId}:${e.attempt}`)
+      }
+    );
+
+    assert.equal(res.status, "COMPLETED");
+    assert.equal(calls, 2);
+    assert.deepEqual(events, [
+      "start:t1:1",
+      "done:t1:1",
+      "start:f1:1",
+      "fail:f1:1",
+      "start:f1:2",
+      "done:f1:2"
+    ]);
+  });
+
+  it("times out a slow node when exceeding timeoutMs", async () => {
+    const { z } = await import("zod");
+    const slowType = "action.p23_slow_test";
+    if (!hasNode(slowType)) {
+      registerNode({
+        type: slowType,
+        category: "action",
+        name: "Slow Test Node",
+        configSchema: z.object({}),
+        async execute() {
+          await new Promise((r) => setTimeout(r, 300));
+          return { ok: true };
+        }
+      });
+    }
+
+    const res = await executeWorkflow(
+      {
+        schemaVersion: 1,
+        name: "Timeout Test",
+        triggerNodeId: "t1",
+        nodes: [
+          { id: "t1", type: "trigger.manual", name: "T", config: {} },
+          { id: "s1", type: slowType, name: "S", config: { timeoutMs: 80 } }
+        ],
+        edges: [{ id: "e1", source: "t1", target: "s1" }]
+      },
+      {}
+    );
+    assert.equal(res.status, "FAILED");
+    assert.match(res.error, /timed out/i);
+  });
+
+  it("stops before next node when isCancelled returns true", async () => {
+    let checks = 0;
+    const res = await executeWorkflow(
+      {
+        schemaVersion: 1,
+        name: "Cancel Test",
+        triggerNodeId: "t1",
+        nodes: [
+          { id: "t1", type: "trigger.manual", name: "T", config: {} },
+          { id: "a1", type: "action.log", name: "A", config: { message: "never" } }
+        ],
+        edges: [{ id: "e1", source: "t1", target: "a1" }]
+      },
+      {},
+      {
+        isCancelled: () => {
+          checks++;
+          return checks >= 3;
+        }
+      }
+    );
+    assert.equal(res.status, "CANCELLED");
+    assert.equal(res.executionLogs.length, 1);
+  });
+});
+
+describe("cron-validator", () => {
+  it("accepts valid cron expressions and IANA timezones", () => {
+    assert.equal(isValidTimezone("UTC"), true);
+    assert.equal(isValidTimezone("Asia/Kolkata"), true);
+    const out = validateScheduleConfig({
+      cron: "*/15 * * * *",
+      timezone: "Asia/Kolkata"
+    });
+    assert.equal(out.cron, "*/15 * * * *");
+    assert.equal(out.timezone, "Asia/Kolkata");
+    assert.ok(out.nextRunAt instanceof Date);
+  });
+
+  it("rejects invalid cron expressions and invalid timezones", () => {
+    assert.equal(isValidTimezone("Mars/Olympus"), false);
+    assert.throws(() => validateScheduleConfig({ cron: "" }));
+    assert.throws(() => validateScheduleConfig({ cron: "99 99 * * *" }));
+    assert.throws(() =>
+      validateScheduleConfig({ cron: "0 9 * * *", timezone: "Invalid/Zone" })
+    );
+  });
+});
+
+describe("action.llm", () => {
+  it("executes mock provider with interpolated prompt & systemPrompt", async () => {
+    const out = await llmNode.execute(
+      {
+        provider: "mock",
+        systemPrompt: "Be concise for {{input.tier}}",
+        prompt: "Summarize lead {{trigger.body.name}}",
+        temperature: 0.2,
+        maxTokens: 256,
+        timeoutMs: 5000
+      },
+      { input: { tier: "SMB" }, trigger: { body: { name: "Riya" } } }
+    );
+    assert.equal(out.provider, "mock");
+    assert.equal(out.model, "mock-llm-v1");
+    assert.equal(out.text, "[mock:mock-llm-v1] (Be concise for SMB) Summarize lead Riya");
+    assert.equal(out.finishReason, "stop");
+    assert.ok(out.usage.totalTokens > 0);
+  });
+
+  it("rejects non-mock providers without credentialId or organization context", async () => {
+    await assert.rejects(
+      () =>
+        llmNode.execute(
+          { provider: "openai", prompt: "Hi", temperature: 0.2, maxTokens: 100, timeoutMs: 5000 },
+          {}
+        ),
+      /credentialId is required/
+    );
+    await assert.rejects(
+      () =>
+        llmNode.execute(
+          {
+            provider: "gemini",
+            prompt: "Hi",
+            credentialId: "11111111-1111-4111-8111-111111111111",
+            temperature: 0.2,
+            maxTokens: 100,
+            timeoutMs: 5000
+          },
+          {},
+          {}
+        ),
+      /Organization context is required/
+    );
+  });
+
+  it("scrubs API key from provider error messages", async () => {
+    const fakeKey = "sk-test-never-leak-me";
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      text: async () => `Incorrect API key provided: ${fakeKey}`
+    });
+    try {
+      const { prisma } = await import("@orkiva/database");
+      const origFindFirst = prisma.credential.findFirst;
+      const { encryptSecretObject } = await import("../src/security/credentials-crypto.js");
+      const { env } = await import("../src/config/env.js");
+      const enc = encryptSecretObject({ apiKey: fakeKey }, env.credentialsEncryptionKey);
+      prisma.credential.findFirst = async () => ({
+        id: "11111111-1111-4111-8111-111111111111",
+        name: "Mocked",
+        provider: "openai",
+        ...enc
+      });
+
+      try {
+        await assert.rejects(
+          () =>
+            llmNode.execute(
+              {
+                provider: "openai",
+                prompt: "Hello",
+                credentialId: "11111111-1111-4111-8111-111111111111",
+                temperature: 0.2,
+                maxTokens: 100,
+                timeoutMs: 5000
+              },
+              {},
+              { organizationId: "22222222-2222-4222-8222-222222222222" }
+            ),
+          (err) => {
+            assert.equal(err.message.includes(fakeKey), false, "API key leaked in error!");
+            assert.match(err.message, /\[REDACTED\]/);
+            return true;
+          }
+        );
+      } finally {
+        prisma.credential.findFirst = origFindFirst;
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("supports provider 'groq' validation, request shape, and error/timeout key scrubbing", async () => {
+    // Requires credentialId for non-mock groq provider
+    await assert.rejects(
+      () =>
+        llmNode.execute(
+          { provider: "groq", prompt: "Hi", temperature: 0.2, maxTokens: 100, timeoutMs: 5000 },
+          {}
+        ),
+      /credentialId is required/
+    );
+
+    const parsed = llmNode.configSchema.parse({ provider: "groq", prompt: "Summarize" });
+    assert.equal(parsed.provider, "groq");
+
+    const fakeKey = "gsk_test_never_leak_groq_key";
+    const origFetch = globalThis.fetch;
+    const { prisma } = await import("@orkiva/database");
+    const origFindFirst = prisma.credential.findFirst;
+    const { encryptSecretObject } = await import("../src/security/credentials-crypto.js");
+    const { env } = await import("../src/config/env.js");
+    const enc = encryptSecretObject({ apiKey: fakeKey }, env.credentialsEncryptionKey);
+    prisma.credential.findFirst = async () => ({
+      id: "11111111-1111-4111-8111-111111111111",
+      name: "Groq Key",
+      provider: "groq",
+      ...enc
+    });
+
+    try {
+      // 1. Verify OpenAI-compatible Groq request shape & normalized response
+      let capturedUrl;
+      let capturedInit;
+      globalThis.fetch = async (url, init) => {
+        capturedUrl = url;
+        capturedInit = init;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            model: "qwen/qwen3.8-27b",
+            choices: [
+              {
+                message: { content: "Groq summary ok" },
+                finish_reason: "stop"
+              }
+            ],
+            usage: {
+              prompt_tokens: 12,
+              completion_tokens: 5,
+              total_tokens: 17
+            }
+          })
+        };
+      };
+
+      const res = await llmNode.execute(
+        {
+          provider: "groq",
+          prompt: "Lead: {{trigger.name}}",
+          systemPrompt: "Be concise",
+          credentialId: "11111111-1111-4111-8111-111111111111",
+          temperature: 0.3,
+          maxTokens: 200,
+          timeoutMs: 5000
+        },
+        { trigger: { name: "Riya" } },
+        { organizationId: "22222222-2222-4222-8222-222222222222" }
+      );
+
+      assert.equal(capturedUrl, "https://api.groq.com/openai/v1/chat/completions");
+      assert.equal(capturedInit.method, "POST");
+      assert.equal(capturedInit.redirect, "error");
+      assert.equal(capturedInit.headers.Authorization, `Bearer ${fakeKey}`);
+      const payload = JSON.parse(capturedInit.body);
+      assert.equal(payload.model, "qwen/qwen3.8-27b");
+      assert.equal(payload.temperature, 0.3);
+      assert.equal(payload.max_tokens, 200);
+      assert.deepEqual(payload.messages, [
+        { role: "system", content: "Be concise" },
+        { role: "user", content: "Lead: Riya" }
+      ]);
+      assert.deepEqual(res, {
+        provider: "groq",
+        model: "qwen/qwen3.8-27b",
+        text: "Groq summary ok",
+        finishReason: "stop",
+        usage: {
+          promptTokens: 12,
+          completionTokens: 5,
+          totalTokens: 17
+        }
+      });
+
+      // 2. Scrub Groq API key from HTTP error response
+      globalThis.fetch = async () => ({
+        ok: false,
+        status: 401,
+        text: async () => `Invalid API key: ${fakeKey}`
+      });
+
+      await assert.rejects(
+        () =>
+          llmNode.execute(
+            {
+              provider: "groq",
+              prompt: "Hello",
+              credentialId: "11111111-1111-4111-8111-111111111111",
+              temperature: 0.2,
+              maxTokens: 100,
+              timeoutMs: 5000
+            },
+            {},
+            { organizationId: "22222222-2222-4222-8222-222222222222" }
+          ),
+        (err) => {
+          assert.equal(err.message.includes(fakeKey), false, "Groq API key leaked!");
+          assert.match(err.message, /Groq request failed \(401\)/);
+          assert.match(err.message, /\[REDACTED\]/);
+          return true;
+        }
+      );
+
+      // 3. Handle timeout cleanly without leaking key
+      globalThis.fetch = async () => {
+        const err = new Error(`Request aborted for ${fakeKey}`);
+        err.name = "TimeoutError";
+        throw err;
+      };
+
+      await assert.rejects(
+        () =>
+          llmNode.execute(
+            {
+              provider: "groq",
+              prompt: "Hello",
+              credentialId: "11111111-1111-4111-8111-111111111111",
+              temperature: 0.2,
+              maxTokens: 100,
+              timeoutMs: 1200
+            },
+            {},
+            { organizationId: "22222222-2222-4222-8222-222222222222" }
+          ),
+        (err) => {
+          assert.equal(err.message.includes(fakeKey), false, "Groq API key leaked on timeout!");
+          assert.match(err.message, /timed out after 1200ms/);
+          return true;
+        }
+      );
+    } finally {
+      prisma.credential.findFirst = origFindFirst;
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("workflow-generator (P3-2)", () => {
+  it("builds a grounded system prompt with all 9 registered nodes", () => {
+    const sys = buildGeneratorSystemPrompt();
+    for (const type of [
+      "trigger.manual",
+      "trigger.webhook",
+      "trigger.schedule",
+      "action.log",
+      "action.http_request",
+      "action.send_email",
+      "action.llm",
+      "logic.merge",
+      "condition.if"
+    ]) {
+      assert.match(sys, new RegExp(type.replace(".", "\\.")));
+    }
+    assert.match(sys, /JSON ONLY/);
+  });
+
+  it("extracts JSON from fenced markdown and rejects non-JSON", () => {
+    const parsed = extractJsonObject('```json\n{"name":"Demo"}\n```');
+    assert.deepEqual(parsed, { name: "Demo" });
+    assert.throws(() => extractJsonObject("no json here"), /Invalid JSON/);
+  });
+
+  it("generates a valid draft with mock provider and auto-layout positions", async () => {
+    const draft = await generateWorkflowDraft({
+      prompt: "When a webhook arrives, summarize the lead with Groq AI and email sales",
+      provider: "mock"
+    });
+    assert.equal(draft.provider, "mock");
+    assert.equal(draft.repaired, false);
+    assert.equal(draft.definition.schemaVersion, 1);
+    assert.equal(draft.definition.nodes[0].type, "trigger.webhook");
+    assert.ok(draft.definition.nodes.some((n) => n.type === "action.llm"));
+    assert.ok(draft.definition.nodes.some((n) => n.type === "action.send_email"));
+    assert.ok(
+      draft.definition.nodes.every(
+        (n) => typeof n.position?.x === "number" && typeof n.position?.y === "number"
+      )
+    );
+  });
+
+  it("requires credentialId for non-mock providers", async () => {
+    await assert.rejects(
+      () =>
+        generateWorkflowDraft(
+          { prompt: "Send a daily email summary", provider: "groq" },
+          { organizationId: "22222222-2222-4222-8222-222222222222" }
+        ),
+      (err) => err instanceof WorkflowGenerationError && err.statusCode === 400
+    );
+  });
+
+  it("performs 1 bounded repair retry and succeeds with warning for missing LLM credentialId", async () => {
+    let calls = 0;
+    const seenPrompts = [];
+    const draft = await generateWorkflowDraft(
+      {
+        prompt: "Every morning summarize metrics with Groq",
+        provider: "groq",
+        credentialId: "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        organizationId: "22222222-2222-4222-8222-222222222222",
+        llmCaller: async (args) => {
+          calls++;
+          seenPrompts.push(args.prompt);
+          if (calls === 1) {
+            // Invalid: bad cron + unknown node type
+            return {
+              provider: "groq",
+              model: "qwen/qwen3.8-27b",
+              text: JSON.stringify({
+                name: "Morning Metrics",
+                definition: {
+                  schemaVersion: 1,
+                  name: "Morning Metrics",
+                  triggerNodeId: "t1",
+                  nodes: [
+                    { id: "t1", type: "trigger.schedule", name: "Sched", config: { cron: "not-a-cron" } },
+                    { id: "a1", type: "action.slack", name: "Slack", config: {} }
+                  ],
+                  edges: [{ id: "e1", source: "t1", target: "a1" }]
+                }
+              })
+            };
+          }
+          // Repaired output
+          return {
+            provider: "groq",
+            model: "qwen/qwen3.8-27b",
+            text: JSON.stringify({
+              name: "Morning Metrics",
+              description: "Daily Groq summary",
+              definition: {
+                schemaVersion: 1,
+                name: "Morning Metrics",
+                triggerNodeId: "t1",
+                nodes: [
+                  { id: "t1", type: "trigger.schedule", name: "Sched", config: { cron: "0 9 * * *", timezone: "UTC" } },
+                  { id: "a1", type: "action.llm", name: "Summarize", config: { provider: "groq", prompt: "Summarize" } }
+                ],
+                edges: [{ id: "e1", source: "t1", target: "a1" }]
+              }
+            })
+          };
+        }
+      }
+    );
+
+    assert.equal(calls, 2);
+    assert.match(seenPrompts[1], /failed validation/);
+    assert.equal(draft.repaired, true);
+    assert.equal(draft.provider, "groq");
+    assert.equal(draft.model, "qwen/qwen3.8-27b");
+    assert.ok(draft.warnings.length >= 1);
+  });
+
+  it("throws 422 after 1 failed repair retry (e.g., persistent cycle)", async () => {
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        generateWorkflowDraft(
+          {
+            prompt: "Looping workflow test",
+            provider: "groq",
+            credentialId: "11111111-1111-4111-8111-111111111111"
+          },
+          {
+            organizationId: "22222222-2222-4222-8222-222222222222",
+            llmCaller: async () => {
+              calls++;
+              return {
+                provider: "groq",
+                model: "qwen/qwen3.8-27b",
+                text: JSON.stringify({
+                  name: "Cyclic Flow",
+                  definition: {
+                    schemaVersion: 1,
+                    name: "Cyclic Flow",
+                    triggerNodeId: "t1",
+                    nodes: [
+                      { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+                      { id: "a1", type: "action.log", name: "Log A", config: { message: "a" } },
+                      { id: "a2", type: "action.log", name: "Log B", config: { message: "b" } }
+                    ],
+                    edges: [
+                      { id: "e1", source: "t1", target: "a1" },
+                      { id: "e2", source: "a1", target: "a2" },
+                      { id: "e3", source: "a2", target: "a1" }
+                    ]
+                  }
+                })
+              };
+            }
+          }
+        ),
+      (err) => {
+        assert.ok(err instanceof WorkflowGenerationError);
+        assert.equal(err.statusCode, 422);
+        assert.equal(calls, 2);
+        assert.ok(err.errors.some((e) => /cycle/i.test(e.message)));
+        return true;
+      }
+    );
+  });
+});
+
+describe("parallel DAG execution & logic.merge (P3-3)", () => {
+  it("runs independent fan-out branches concurrently and merges with wait_all", async () => {
+    const { z } = await import("zod");
+    const testNodeType = "action.test_parallel_delay";
+    if (!hasNode(testNodeType)) {
+      registerNode({
+        type: testNodeType,
+        category: "action",
+        name: "Test Delay",
+        configSchema: z.object({
+          label: z.string(),
+          delayMs: z.number().int().min(0).max(1000)
+        }),
+        async execute(cfg) {
+          const startedAt = Date.now();
+          await new Promise((r) => setTimeout(r, cfg.delayMs));
+          const finishedAt = Date.now();
+          return { label: cfg.label, startedAt, finishedAt };
+        }
+      });
+    }
+
+    const wf = {
+      schemaVersion: 1,
+      name: "Parallel Fan-Out",
+      triggerNodeId: "t1",
+      nodes: [
+        { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+        { id: "b1", type: testNodeType, name: "Branch 1", config: { label: "one", delayMs: 80 } },
+        { id: "b2", type: testNodeType, name: "Branch 2", config: { label: "two", delayMs: 80 } },
+        { id: "m1", type: "logic.merge", name: "Merge", config: { mode: "wait_all" } }
+      ],
+      edges: [
+        { id: "e1", source: "t1", target: "b1" },
+        { id: "e2", source: "t1", target: "b2" },
+        { id: "e3", source: "b1", target: "m1" },
+        { id: "e4", source: "b2", target: "m1" }
+      ]
+    };
+
+    const res = await executeWorkflow(wf, {}, { maxConcurrency: 5 });
+    assert.equal(res.status, "COMPLETED");
+
+    const out1 = res.context.b1;
+    const out2 = res.context.b2;
+    assert.ok(out1 && out2);
+    // Verify execution windows overlapped (true concurrency)
+    assert.ok(
+      out1.startedAt < out2.finishedAt && out2.startedAt < out1.finishedAt,
+      `Expected overlapping execution windows: b1=[${out1.startedAt},${out1.finishedAt}] b2=[${out2.startedAt},${out2.finishedAt}]`
+    );
+
+    const mergeOut = res.context.m1;
+    assert.equal(mergeOut.mode, "wait_all");
+    assert.equal(mergeOut.count, 2);
+    assert.equal(mergeOut.merged.b1.label, "one");
+    assert.equal(mergeOut.merged.b2.label, "two");
+  });
+
+  it("handles a failing parallel branch without corrupting sibling step logs", async () => {
+    const { z } = await import("zod");
+    const testFailType = "action.test_parallel_fail";
+    if (!hasNode(testFailType)) {
+      registerNode({
+        type: testFailType,
+        category: "action",
+        name: "Test Fail",
+        configSchema: z.object({
+          delayMs: z.number().int().min(0).max(1000),
+          shouldFail: z.boolean()
+        }),
+        async execute(cfg) {
+          await new Promise((r) => setTimeout(r, cfg.delayMs));
+          if (cfg.shouldFail) {
+            throw new Error("Simulated branch failure");
+          }
+          return { ok: true };
+        }
+      });
+    }
+
+    const events = [];
+    const wf = {
+      schemaVersion: 1,
+      name: "Parallel Partial Fail",
+      triggerNodeId: "t1",
+      nodes: [
+        { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+        { id: "ok_b", type: testFailType, name: "OK Branch", config: { delayMs: 80, shouldFail: false } },
+        { id: "bad_b", type: testFailType, name: "Fail Branch", config: { delayMs: 20, shouldFail: true } },
+        { id: "m1", type: "logic.merge", name: "Merge", config: { mode: "wait_all" } }
+      ],
+      edges: [
+        { id: "e1", source: "t1", target: "ok_b" },
+        { id: "e2", source: "t1", target: "bad_b" },
+        { id: "e3", source: "ok_b", target: "m1" },
+        { id: "e4", source: "bad_b", target: "m1" }
+      ]
+    };
+
+    const res = await executeWorkflow(
+      wf,
+      {},
+      {
+        onStepComplete: ({ nodeId }) => events.push(`complete:${nodeId}`),
+        onStepFail: ({ nodeId }) => events.push(`fail:${nodeId}`)
+      }
+    );
+
+    assert.equal(res.status, "FAILED");
+    assert.match(res.error, /Simulated branch failure/);
+    assert.ok(events.includes("complete:ok_b"), "Sibling OK branch must settle cleanly");
+    assert.ok(events.includes("fail:bad_b"), "Failing branch must record fail hook");
+    assert.equal(
+      res.executionLogs.find((l) => l.nodeId === "ok_b")?.status,
+      "SUCCESS"
+    );
+    assert.equal(
+      res.executionLogs.find((l) => l.nodeId === "bad_b")?.status,
+      "FAILED"
+    );
+    // Downstream merge must NOT run when an upstream branch failed
+    assert.equal(res.executionLogs.find((l) => l.nodeId === "m1"), undefined);
+  });
+
+  it("ignores skipped conditional branches in logic.merge wait_all", async () => {
+    const wf = {
+      schemaVersion: 1,
+      name: "Conditional Merge",
+      triggerNodeId: "t1",
+      nodes: [
+        { id: "t1", type: "trigger.manual", name: "Start", config: {} },
+        {
+          id: "c1",
+          type: "condition.if",
+          name: "High Value",
+          config: {
+            condition: {
+              type: "rule",
+              field: "trigger.amount",
+              comparison: "GREATER_THAN",
+              value: 100
+            }
+          }
+        },
+        { id: "b_yes", type: "action.log", name: "Yes", config: { message: "vip" } },
+        { id: "b_no", type: "action.log", name: "No", config: { message: "std" } },
+        { id: "m1", type: "logic.merge", name: "Join", config: { mode: "wait_all" } }
+      ],
+      edges: [
+        { id: "e1", source: "t1", target: "c1" },
+        { id: "e2", source: "c1", sourceHandle: "true", target: "b_yes" },
+        { id: "e3", source: "c1", sourceHandle: "false", target: "b_no" },
+        { id: "e4", source: "b_yes", target: "m1" },
+        { id: "e5", source: "b_no", target: "m1" }
+      ]
+    };
+
+    const res = await executeWorkflow(wf, { amount: 250 });
+    assert.equal(res.status, "COMPLETED");
+    assert.equal(res.context.m1.count, 1);
+    assert.equal(res.context.m1.merged.b_yes.message, "vip");
+    assert.equal("b_no" in res.context.m1.merged, false);
+    assert.equal(
+      res.executionLogs.find((l) => l.nodeId === "b_no")?.status,
+      "SKIPPED"
+    );
+  });
+});
+
+describe("execution telemetry (P3-4)", () => {
+  it("estimates LLM cost safely and falls back to 0 for mock or unknown models", () => {
+    assert.equal(
+      estimateLlmCostUsd({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        promptTokens: 1_000_000,
+        completionTokens: 1_000_000
+      }),
+      0.75
+    );
+    assert.equal(
+      estimateLlmCostUsd({
+        provider: "mock",
+        model: "mock-llm-v1",
+        promptTokens: 5000,
+        completionTokens: 5000
+      }),
+      0
+    );
+    assert.equal(
+      estimateLlmCostUsd({
+        provider: "unknown",
+        model: "mystery-v9",
+        promptTokens: 1000,
+        completionTokens: 1000
+      }),
+      0
+    );
+    assert.equal(
+      estimateLlmCostUsd(
+        { provider: "groq", model: "custom-model", promptTokens: 1000, completionTokens: 2000 },
+        { "groq:custom-model": { prompt: 1, completion: 2 } }
+      ),
+      0.005
+    );
+  });
+
+  it("aggregates tokens and cost across successful action.llm steps only", () => {
+    const telemetry = aggregateExecutionTelemetry([
+      { nodeId: "t1", nodeType: "trigger.manual", status: "SUCCESS", output: {} },
+      {
+        nodeId: "llm1",
+        nodeType: "action.llm",
+        status: "SUCCESS",
+        output: {
+          provider: "openai",
+          model: "gpt-4o-mini",
+          text: "Hello",
+          usage: { promptTokens: 1000, completionTokens: 500, totalTokens: 1500 }
+        }
+      },
+      {
+        nodeId: "llm2",
+        nodeType: "action.llm",
+        status: "SUCCESS",
+        output: {
+          provider: "mock",
+          model: "mock-llm-v1",
+          text: "Mock",
+          usage: { promptTokens: 200, completionTokens: 100 }
+        }
+      },
+      {
+        nodeId: "llm3",
+        nodeType: "action.llm",
+        status: "FAILED",
+        error: "timeout"
+      }
+    ]);
+
+    assert.deepEqual(telemetry, {
+      totalTokens: 1800,
+      promptTokens: 1200,
+      completionTokens: 600,
+      estimatedCostUsd: 0.00045,
+      llmStepCount: 2
+    });
+
+    assert.deepEqual(aggregateExecutionTelemetry(null), {
+      totalTokens: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      llmStepCount: 0
+    });
+  });
+});
+
+describe("webhook idempotency (P3-5)", () => {
+  it("validates Idempotency-Key and X-Idempotency-Key headers", () => {
+    assert.deepEqual(extractIdempotencyKey({}), {
+      present: false,
+      valid: true,
+      key: null
+    });
+    assert.deepEqual(extractIdempotencyKey({ "idempotency-key": "  evt_123  " }), {
+      present: true,
+      valid: true,
+      key: "evt_123"
+    });
+    assert.deepEqual(extractIdempotencyKey({ "x-idempotency-key": "evt_456" }), {
+      present: true,
+      valid: true,
+      key: "evt_456"
+    });
+    assert.equal(extractIdempotencyKey({ "idempotency-key": "   " }).valid, false);
+    assert.equal(
+      extractIdempotencyKey({ "idempotency-key": "a".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1) }).valid,
+      false
+    );
+    assert.equal(extractIdempotencyKey({ "idempotency-key": ["a", "b"] }).valid, false);
+  });
+
+  it("scopes Redis keys per workflow and hashes the raw key", () => {
+    const rawKey = "sensitive-provider-event-999";
+    const k1 = buildIdempotencyRedisKey("wf-1", rawKey);
+    const k2 = buildIdempotencyRedisKey("wf-2", rawKey);
+    assert.match(k1, /^idemp:webhook:wf-1:[0-9a-f]{64}$/);
+    assert.notEqual(k1, k2);
+    assert.equal(k1.includes(rawKey), false);
+  });
+
+  it("claims, detects in-progress race, returns finalized duplicate, and rolls back cleanly", async () => {
+    const store = new Map();
+    const fakeRedis = {
+      async set(key, value, _ex, _ttl, nx) {
+        if (nx === "NX" && store.has(key)) return null;
+        store.set(key, value);
+        return "OK";
+      },
+      async get(key) {
+        return store.has(key) ? store.get(key) : null;
+      },
+      async del(key) {
+        store.delete(key);
+        return 1;
+      }
+    };
+
+    const key = buildIdempotencyRedisKey("wf-1", "evt-1");
+
+    // 1. First claim succeeds
+    const c1 = await claimIdempotencyKey(fakeRedis, key, 60);
+    assert.equal(c1.claimed, true);
+
+    // 2. Concurrent delivery while IN_PROGRESS -> race guard
+    const cRace = await claimIdempotencyKey(fakeRedis, key, 60);
+    assert.equal(cRace.claimed, false);
+    assert.equal(cRace.inProgress, true);
+
+    // 3. Finalize stores execution record; duplicate returns original record
+    await finalizeIdempotencyKey(fakeRedis, key, { executionId: "ex-1", status: "PENDING" }, 60);
+    const cDup = await claimIdempotencyKey(fakeRedis, key, 60);
+    assert.equal(cDup.claimed, false);
+    assert.equal(cDup.inProgress, false);
+    assert.deepEqual(cDup.record, { executionId: "ex-1", status: "PENDING" });
+
+    // 4. Release allows safe retry
+    await releaseIdempotencyKey(fakeRedis, key);
+    const cRetry = await claimIdempotencyKey(fakeRedis, key, 60);
+    assert.equal(cRetry.claimed, true);
+  });
+});
+
+describe("action.send_email SMTP provider (P3-6)", () => {
+  it("keeps provider 'mock' working with zero network calls", async () => {
+    const res = await sendEmailNode.execute(
+      {
+        provider: "mock",
+        to: "{{trigger.email}}",
+        subject: "Hi {{trigger.name}}",
+        body: "Welcome!"
+      },
+      { trigger: { email: "dev@example.com", name: "Riya" } }
+    );
+    assert.equal(res.success, true);
+    assert.equal(res.provider, "mock");
+    assert.match(res.messageId, /^mock_/);
+    assert.equal(res.to, "dev@example.com");
+    assert.equal(res.subject, "Hi Riya");
+  });
+
+  it("rejects provider 'smtp' without credentialId", () => {
+    const parsed = sendEmailNode.configSchema.safeParse({
+      provider: "smtp",
+      to: "user@example.com",
+      subject: "Test",
+      body: "Body"
+    });
+    assert.equal(parsed.success, false);
+    assert.match(parsed.error.issues[0].message, /credentialId is required/);
+  });
+
+  it("resolves SMTP credential via vault, interpolates email, and scrubs password on error", async () => {
+    const fakePass = "super_secret_smtp_app_password";
+    const { prisma } = await import("@orkiva/database");
+    const { encryptSecretObject } = await import("../src/security/credentials-crypto.js");
+    const { env } = await import("../src/config/env.js");
+    const origFindFirst = prisma.credential.findFirst;
+    const enc = encryptSecretObject(
+      {
+        host: "smtp.example.com",
+        port: 587,
+        secure: false,
+        user: "mailer@example.com",
+        pass: fakePass
+      },
+      env.credentialsEncryptionKey
+    );
+
+    prisma.credential.findFirst = async () => ({
+      id: "11111111-1111-4111-8111-111111111111",
+      name: "SMTP Cred",
+      provider: "smtp",
+      ...enc
+    });
+
+    try {
+      let capturedTransportCfg;
+      let capturedMail;
+      let closed = false;
+
+      const res = await sendEmailNode.execute(
+        {
+          provider: "smtp",
+          credentialId: "11111111-1111-4111-8111-111111111111",
+          to: "{{trigger.to}}",
+          subject: "Order {{trigger.id}}",
+          body: "Confirmed for {{trigger.name}}"
+        },
+        { trigger: { to: "buyer@example.com", id: "42", name: "Kiran" } },
+        {
+          organizationId: "22222222-2222-4222-8222-222222222222",
+          transportFactory: (cfg) => {
+            capturedTransportCfg = cfg;
+            return {
+              async sendMail(mail) {
+                capturedMail = mail;
+                return { messageId: "<msg-42@example.com>" };
+              },
+              close() {
+                closed = true;
+              }
+            };
+          }
+        }
+      );
+
+      assert.equal(capturedTransportCfg.host, "smtp.example.com");
+      assert.equal(capturedTransportCfg.port, 587);
+      assert.equal(capturedTransportCfg.secure, false);
+      assert.equal(capturedTransportCfg.auth.user, "mailer@example.com");
+      assert.equal(capturedTransportCfg.auth.pass, fakePass);
+      assert.deepEqual(capturedMail, {
+        from: "mailer@example.com",
+        to: "buyer@example.com",
+        subject: "Order 42",
+        text: "Confirmed for Kiran"
+      });
+      assert.equal(closed, true);
+      assert.equal(res.success, true);
+      assert.equal(res.provider, "smtp");
+      assert.equal(res.messageId, "<msg-42@example.com>");
+      assert.equal(JSON.stringify(res).includes(fakePass), false);
+
+      // Verify password is scrubbed if SMTP transport throws
+      await assert.rejects(
+        () =>
+          sendEmailNode.execute(
+            {
+              provider: "smtp",
+              credentialId: "11111111-1111-4111-8111-111111111111",
+              to: "buyer@example.com",
+              subject: "Fail",
+              body: "Test"
+            },
+            {},
+            {
+              organizationId: "22222222-2222-4222-8222-222222222222",
+              transportFactory: () => ({
+                async sendMail() {
+                  throw new Error(`AUTH failed for password ${fakePass}`);
+                },
+                close() {}
+              })
+            }
+          ),
+        (err) => {
+          assert.equal(err.message.includes(fakePass), false, "SMTP password leaked!");
+          assert.match(err.message, /\[REDACTED\]/);
+          return true;
+        }
+      );
+    } finally {
+      prisma.credential.findFirst = origFindFirst;
+    }
+  });
+});

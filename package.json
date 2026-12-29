@@ -2,15 +2,23 @@
   "name": "orkiva",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "AI-powered general-purpose workflow automation platform",
   "workspaces": [
     "services/*",
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
-
   "scripts": {
     "dev:gateway": "npm run dev --workspace=@orkiva/api-gateway",
     "dev:auth": "npm run dev --workspace=@orkiva/auth-service",
-    "test": "npm run test --workspaces --if-present"
+    "dev:workflow": "npm run dev --workspace=@orkiva/workflow-service",
+    "dev:worker": "node services/workflow-service/src/start-worker.js",
+    "dev:web": "npm run dev --workspace=@orkiva/web",
+    "build:web": "npm run build --workspace=@orkiva/web",
+    "test": "npm run test:unit",
+    "test:unit": "npm run test:unit --workspaces --if-present",
+    "test:integration": "node --test --test-concurrency=1 services/auth-service/tests/auth-org.integration.test.js services/workflow-service/tests/workflow-queue.integration.test.js",
+    "test:e2e": "node --test --test-concurrency=1 tests/e2e/gateway.e2e.test.js"
   }
 }

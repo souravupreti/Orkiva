@@ -1,0 +1,676 @@
+import { useState, useEffect, useCallback } from "react";
+import { useParams, useNavigate, Link } from "react-router-dom";
+import {
+  ReactFlow,
+  Background,
+  Controls,
+  addEdge,
+  useNodesState,
+  useEdgesState
+} from "@xyflow/react";
+import { apiRequest } from "../lib/api.js";
+import { useAuth } from "../context/AuthContext.jsx";
+
+const toFlowNodes = (defNodes = [], triggerNodeId) =>
+  defNodes.map((n, index) => {
+    const hasSavedPosition =
+      n.position &&
+      typeof n.position.x === "number" &&
+      Number.isFinite(n.position.x) &&
+      typeof n.position.y === "number" &&
+      Number.isFinite(n.position.y);
+
+    return {
+      id: n.id,
+      position: hasSavedPosition
+        ? { x: n.position.x, y: n.position.y }
+        : { x: 180 + (index % 3) * 240, y: 120 + Math.floor(index / 3) * 140 },
+      data: {
+        label: `${n.name} (${n.type})${n.id === triggerNodeId ? " [TRIGGER]" : ""}`,
+        nodeType: n.type,
+        name: n.name,
+        config: n.config || {}
+      }
+    };
+  });
+
+const toFlowEdges = (defEdges = []) =>
+  defEdges.map((e) => ({
+    id: e.id,
+    source: e.source,
+    target: e.target,
+    label: e.sourceHandle || undefined,
+    data: { sourceHandle: e.sourceHandle }
+  }));
+
+export default function WorkflowBuilderPage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const { canEditWorkflows } = useAuth();
+
+  const [nodes, setNodes, onNodesChange] = useNodesState([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+  const [catalog, setCatalog] = useState([]);
+
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [isActive, setIsActive] = useState(true);
+  const [triggerNodeId, setTriggerNodeId] = useState("");
+
+  const [selectedNodeId, setSelectedNodeId] = useState(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState(null);
+  const [configText, setConfigText] = useState("{}");
+
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  // Test Input Modal (P3-3)
+  const [showRunModal, setShowRunModal] = useState(false);
+  const [runInputText, setRunInputText] = useState("{}");
+  const [runError, setRunError] = useState("");
+  const [running, setRunning] = useState(false);
+
+  // Version History Modal (P3-7)
+  const [showHistory, setShowHistory] = useState(false);
+  const [versions, setVersions] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [restoringVersionId, setRestoringVersionId] = useState(null);
+
+  const openHistory = async () => {
+    setShowHistory(true);
+    setHistoryError("");
+    setHistoryLoading(true);
+    try {
+      const res = await apiRequest(`/workflows/${id}/versions`);
+      setVersions(res.data || []);
+    } catch (err) {
+      setHistoryError(err.message);
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const handleRestoreVersion = async (version) => {
+    if (
+      !window.confirm(
+        `Restore workflow definition to v${version.version}? A new snapshot will be appended.`
+      )
+    ) {
+      return;
+    }
+    setHistoryError("");
+    setRestoringVersionId(version.id);
+    try {
+      const res = await apiRequest(
+        `/workflows/${id}/versions/${version.id}/rollback`,
+        { method: "POST" }
+      );
+      const wf = res.data.workflow;
+      setTriggerNodeId(wf.definition?.triggerNodeId || "");
+      setNodes(toFlowNodes(wf.definition?.nodes, wf.definition?.triggerNodeId));
+      setEdges(toFlowEdges(wf.definition?.edges));
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setMessage(res.message || `Restored to v${version.version}.`);
+      const listRes = await apiRequest(`/workflows/${id}/versions`);
+      setVersions(listRes.data || []);
+    } catch (err) {
+      setHistoryError(err.message);
+    } finally {
+      setRestoringVersionId(null);
+    }
+  };
+
+  const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
+  const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const [wfRes, nodesRes] = await Promise.all([
+        apiRequest(`/workflows/${id}`),
+        apiRequest("/nodes", { skipAuth: true, skipOrg: true })
+      ]);
+      const wf = wfRes.data;
+      setName(wf.name);
+      setDescription(wf.description || "");
+      setIsActive(Boolean(wf.isActive));
+      setTriggerNodeId(wf.definition?.triggerNodeId || "");
+      setNodes(toFlowNodes(wf.definition?.nodes, wf.definition?.triggerNodeId));
+      setEdges(toFlowEdges(wf.definition?.edges));
+      setCatalog(nodesRes.nodes || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [id, setNodes, setEdges]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (selectedNode) {
+      setConfigText(JSON.stringify(selectedNode.data.config || {}, null, 2));
+    }
+  }, [selectedNodeId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onConnect = useCallback(
+    (connection) => {
+      setEdges((eds) =>
+        addEdge(
+          {
+            ...connection,
+            id: `edge_${Date.now()}`
+          },
+          eds
+        )
+      );
+    },
+    [setEdges]
+  );
+
+  const handleAddNode = (template) => {
+    const newId = `${template.category}_${Date.now().toString(36)}`;
+    const newNode = {
+      id: newId,
+      position: { x: 180 + (nodes.length % 4) * 60, y: 120 + (nodes.length % 4) * 60 },
+      data: {
+        label: `${template.name} (${template.type})`,
+        nodeType: template.type,
+        name: template.name,
+        config:
+          template.type === "action.log"
+            ? { message: "Hello from Orkiva" }
+            : template.type === "trigger.schedule"
+              ? { cron: "0 9 * * *", timezone: "UTC" }
+              : template.type === "action.llm"
+                ? { provider: "mock", prompt: "Summarize: {{trigger.input}}" }
+                : template.type === "logic.merge"
+                  ? { mode: "wait_all" }
+                  : {}
+      }
+    };
+    setNodes((nds) => [...nds, newNode]);
+    if (!triggerNodeId && template.category === "trigger") {
+      setTriggerNodeId(newId);
+    }
+    setSelectedNodeId(newId);
+    setSelectedEdgeId(null);
+  };
+
+  const applyNodeName = (newName) => {
+    setNodes((nds) =>
+      nds.map((n) =>
+        n.id === selectedNodeId
+          ? {
+              ...n,
+              data: {
+                ...n.data,
+                name: newName,
+                label: `${newName} (${n.data.nodeType})${
+                  n.id === triggerNodeId ? " [TRIGGER]" : ""
+                }`
+              }
+            }
+          : n
+      )
+    );
+  };
+
+  const applyNodeConfig = () => {
+    setError("");
+    try {
+      const parsed = JSON.parse(configText);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setError("Node config must be a JSON object.");
+        return;
+      }
+      setNodes((nds) =>
+        nds.map((n) =>
+          n.id === selectedNodeId
+            ? { ...n, data: { ...n.data, config: parsed } }
+            : n
+        )
+      );
+      setMessage("Node config updated locally. Click Save to persist.");
+    } catch {
+      setError("Node config contains invalid JSON.");
+    }
+  };
+
+  const deleteSelectedNode = () => {
+    setNodes((nds) => nds.filter((n) => n.id !== selectedNodeId));
+    setEdges((eds) =>
+      eds.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId)
+    );
+    setSelectedNodeId(null);
+  };
+
+  const applyEdgeBranch = (sourceHandle) => {
+    setEdges((eds) =>
+      eds.map((e) =>
+        e.id === selectedEdgeId
+          ? {
+              ...e,
+              label: sourceHandle || undefined,
+              data: { ...e.data, sourceHandle: sourceHandle || undefined }
+            }
+          : e
+      )
+    );
+  };
+
+  const deleteSelectedEdge = () => {
+    setEdges((eds) => eds.filter((e) => e.id !== selectedEdgeId));
+    setSelectedEdgeId(null);
+  };
+
+  const handleSave = async () => {
+    setError("");
+    setMessage("");
+    setSaving(true);
+    try {
+      const definition = {
+        schemaVersion: 1,
+        name,
+        description: description || undefined,
+        triggerNodeId,
+        nodes: nodes.map((n) => ({
+          id: n.id,
+          type: n.data.nodeType,
+          name: n.data.name,
+          config: n.data.config || {},
+          position: {
+            x: Math.round(n.position.x * 100) / 100,
+            y: Math.round(n.position.y * 100) / 100
+          }
+        })),
+        edges: edges.map((e) => {
+          const edgeObj = { id: e.id, source: e.source, target: e.target };
+          if (e.data?.sourceHandle) {
+            edgeObj.sourceHandle = e.data.sourceHandle;
+          }
+          return edgeObj;
+        })
+      };
+
+      await apiRequest(`/workflows/${id}`, {
+        method: "PUT",
+        body: {
+          name,
+          description: description || null,
+          isActive,
+          definition
+        }
+      });
+      setMessage("Workflow saved successfully.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openRunModal = () => {
+    setRunError("");
+    setShowRunModal(true);
+  };
+
+  const handleRunSubmit = async (e) => {
+    e.preventDefault();
+    setRunError("");
+    let parsedInput;
+    try {
+      parsedInput = JSON.parse(runInputText);
+      if (
+        parsedInput === null ||
+        typeof parsedInput !== "object" ||
+        Array.isArray(parsedInput)
+      ) {
+        setRunError("Test input must be a JSON object (e.g. {\"email\":\"a@b.com\"}).");
+        return;
+      }
+    } catch {
+      setRunError("Test input contains invalid JSON.");
+      return;
+    }
+
+    setRunning(true);
+    try {
+      const res = await apiRequest(`/workflows/${id}/execute`, {
+        method: "POST",
+        body: { input: parsedInput }
+      });
+      setShowRunModal(false);
+      navigate(`/executions/${res.data.executionId}`);
+    } catch (err) {
+      setRunError(err.message);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  if (loading) {
+    return <div className="main-content muted">Loading workflow builder...</div>;
+  }
+
+  return (
+    <>
+      <div className="builder-topbar">
+        <div className="row">
+          <Link to="/workflows" className="btn btn-sm">
+            ← Back
+          </Link>
+          <input
+            aria-label="Workflow name"
+            value={name}
+            disabled={!canEditWorkflows}
+            onChange={(e) => setName(e.target.value)}
+            style={{ fontWeight: 600, minWidth: 220 }}
+          />
+          <label className="row muted" style={{ gap: 6, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={isActive}
+              disabled={!canEditWorkflows}
+              onChange={(e) => setIsActive(e.target.checked)}
+            />
+            Active
+          </label>
+        </div>
+
+        <div className="row">
+          <button type="button" className="btn" onClick={openHistory}>
+            History
+          </button>
+          {canEditWorkflows && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={handleSave}
+                disabled={saving}
+              >
+                {saving ? "Saving..." : "Save"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={openRunModal}
+                disabled={!isActive}
+              >
+                Run Workflow
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {(error || message) && (
+        <div style={{ padding: "8px 18px 0" }}>
+          {error && <div className="alert alert-error">{error}</div>}
+          {message && <div className="alert alert-success">{message}</div>}
+        </div>
+      )}
+
+      <div className="builder-grid">
+        <div className="builder-palette">
+          <div style={{ fontWeight: 600, fontSize: 13 }}>Node Palette</div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Click a node to add it to the canvas.
+          </div>
+          {catalog.map((item) => (
+            <button
+              key={item.type}
+              type="button"
+              className="palette-item"
+              disabled={!canEditWorkflows}
+              onClick={() => handleAddNode(item)}
+            >
+              <div className="palette-item-cat">{item.category}</div>
+              <div className="palette-item-name">{item.name}</div>
+              <div className="muted" style={{ fontSize: 11 }}>
+                {item.type}
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="builder-canvas">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onConnect={canEditWorkflows ? onConnect : undefined}
+            onNodeClick={(_, node) => {
+              setSelectedNodeId(node.id);
+              setSelectedEdgeId(null);
+            }}
+            onEdgeClick={(_, edge) => {
+              setSelectedEdgeId(edge.id);
+              setSelectedNodeId(null);
+            }}
+            onPaneClick={() => {
+              setSelectedNodeId(null);
+              setSelectedEdgeId(null);
+            }}
+            fitView
+          >
+            <Background />
+            <Controls />
+          </ReactFlow>
+        </div>
+
+        <div className="builder-inspector">
+          <div style={{ fontWeight: 600, fontSize: 13 }}>Inspector</div>
+          <div className="form-field">
+            <label htmlFor="wf-desc-inline">Description</label>
+            <input
+              id="wf-desc-inline"
+              value={description}
+              disabled={!canEditWorkflows}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Optional description"
+            />
+          </div>
+
+          <hr style={{ border: "none", borderTop: "1px solid var(--border)", width: "100%" }} />
+
+          {selectedNode ? (
+            <div className="stack">
+              <div className="muted">
+                <strong>ID:</strong> {selectedNode.id}
+                <br />
+                <strong>Type:</strong> {selectedNode.data.nodeType}
+              </div>
+              <div className="form-field">
+                <label htmlFor="node-name">Label</label>
+                <input
+                  id="node-name"
+                  value={selectedNode.data.name}
+                  disabled={!canEditWorkflows}
+                  onChange={(e) => applyNodeName(e.target.value)}
+                />
+              </div>
+              {selectedNode.data.nodeType.startsWith("trigger") && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!canEditWorkflows || triggerNodeId === selectedNode.id}
+                  onClick={() => setTriggerNodeId(selectedNode.id)}
+                >
+                  {triggerNodeId === selectedNode.id
+                    ? "Active Trigger Node"
+                    : "Set as Trigger Node"}
+                </button>
+              )}
+              <div className="form-field">
+                <label htmlFor="node-config">Config JSON</label>
+                {selectedNode.data.nodeType === "action.llm" && (
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    Providers: <code>mock</code>, <code>openai</code>, <code>gemini</code>,{" "}
+                    <code>groq</code> (non-mock requires <code>credentialId</code>). Output:{" "}
+                    <code>{"{{steps.<nodeId>.text}}"}</code>
+                  </div>
+                )}
+                {selectedNode.data.nodeType === "action.send_email" && (
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    Providers: <code>mock</code> (default) or <code>smtp</code> (requires{" "}
+                    <code>credentialId</code> pointing to an <code>smtp</code> vault credential).
+                  </div>
+                )}
+                <textarea
+                  id="node-config"
+                  className="code"
+                  rows={10}
+                  disabled={!canEditWorkflows}
+                  value={configText}
+                  onChange={(e) => setConfigText(e.target.value)}
+                />
+              </div>
+              {canEditWorkflows && (
+                <div className="row space-between">
+                  <button type="button" className="btn btn-sm btn-primary" onClick={applyNodeConfig}>
+                    Apply Config
+                  </button>
+                  <button type="button" className="btn btn-sm btn-danger" onClick={deleteSelectedNode}>
+                    Delete Node
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : selectedEdge ? (
+            <div className="stack">
+              <div className="muted">
+                <strong>Edge:</strong> {selectedEdge.source} → {selectedEdge.target}
+              </div>
+              <div className="form-field">
+                <label htmlFor="edge-handle">Branch (for condition.if)</label>
+                <select
+                  id="edge-handle"
+                  value={selectedEdge.data?.sourceHandle || ""}
+                  disabled={!canEditWorkflows}
+                  onChange={(e) => applyEdgeBranch(e.target.value)}
+                >
+                  <option value="">Default (none)</option>
+                  <option value="true">true</option>
+                  <option value="false">false</option>
+                </select>
+              </div>
+              {canEditWorkflows && (
+                <button type="button" className="btn btn-sm btn-danger" onClick={deleteSelectedEdge}>
+                  Delete Edge
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="muted">
+              Select a node or edge on the canvas to configure it.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {showHistory && (
+        <div className="modal-backdrop" onClick={() => setShowHistory(false)}>
+          <div className="modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div className="row space-between" style={{ marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>Version History</h3>
+              <button type="button" className="btn btn-sm" onClick={() => setShowHistory(false)}>
+                Close
+              </button>
+            </div>
+            {historyError && <div className="alert alert-error">{historyError}</div>}
+            {historyLoading ? (
+              <div className="muted">Loading versions...</div>
+            ) : versions.length === 0 ? (
+              <div className="muted">No saved versions yet.</div>
+            ) : (
+              <div className="stack" style={{ maxHeight: 360, overflowY: "auto" }}>
+                {versions.map((ver, index) => (
+                  <div key={ver.id} className="card" style={{ padding: 12 }}>
+                    <div className="row space-between">
+                      <div>
+                        <strong>v{ver.version}</strong>{" "}
+                        {index === 0 && (
+                          <span className="badge badge-active" style={{ marginLeft: 4 }}>
+                            Current
+                          </span>
+                        )}
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {ver.nodeCount} node{ver.nodeCount === 1 ? "" : "s"} ·{" "}
+                          {new Date(ver.createdAt).toLocaleString()}
+                        </div>
+                        {ver.description && (
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            {ver.description}
+                          </div>
+                        )}
+                      </div>
+                      {canEditWorkflows && index > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={restoringVersionId === ver.id}
+                          onClick={() => handleRestoreVersion(ver)}
+                        >
+                          {restoringVersionId === ver.id ? "Restoring..." : "Restore"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {showRunModal && (
+        <div className="modal-backdrop" onClick={() => setShowRunModal(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>Run Workflow — Test Input</h3>
+            <p className="muted" style={{ fontSize: 12, marginTop: 0 }}>
+              Pass a JSON object as trigger input (available as{" "}
+              <code>{"{{trigger.*}}"}</code> or <code>{"{{trigger.body.*}}"}</code>).
+            </p>
+            {runError && <div className="alert alert-error">{runError}</div>}
+            <form onSubmit={handleRunSubmit} className="stack">
+              <div className="form-field">
+                <label htmlFor="run-input-json">Input Payload (JSON)</label>
+                <textarea
+                  id="run-input-json"
+                  className="code"
+                  rows={8}
+                  value={runInputText}
+                  onChange={(e) => setRunInputText(e.target.value)}
+                  placeholder={'{\n  "body": {\n    "email": "user@example.com",\n    "message": "Hello"\n  }\n}'}
+                />
+              </div>
+              <div className="row" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowRunModal(false)}
+                  disabled={running}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={running}>
+                  {running ? "Running..." : "Run Now"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

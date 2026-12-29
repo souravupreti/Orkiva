@@ -1,19 +1,31 @@
 
 import { z } from "zod";
 
+const VALID_NODE_TYPE_PATTERN = /^(trigger|action|condition|logic)(\.[a-z0-9_]+)?$/;
+
+export const workflowNodePositionSchema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite()
+});
+
 // Supported workflow node types
 export const workflowNodeSchema = z.object({
-  id: z.string().min(1),
-  type: z.enum(["trigger", "action", "condition"]),
-  name: z.string().min(1),
-  config: z.record(z.string(), z.unknown()).default({})
+  id: z.string().trim().min(1),
+  type: z.string().regex(
+    VALID_NODE_TYPE_PATTERN,
+    "Invalid node type. Must be trigger, action, condition, or <category>.<name>"
+  ),
+  name: z.string().trim().min(1),
+  config: z.record(z.string(), z.unknown()).default({}),
+  position: workflowNodePositionSchema.optional()
 });
 
 // Connections between workflow nodes
 export const workflowEdgeSchema = z.object({
-  id: z.string().min(1),
-  source: z.string().min(1),
-  target: z.string().min(1)
+  id: z.string().trim().min(1),
+  source: z.string().trim().min(1),
+  target: z.string().trim().min(1),
+  sourceHandle: z.enum(["true", "false"]).optional()
 });
 
 // Complete workflow structure
@@ -37,12 +49,17 @@ export const workflowSchema = z.object({
     });
   }
 
-  // Check whether the trigger exists
-  const trigger = workflow.nodes.find(
-    node => node.id === workflow.triggerNodeId
+  const nodesById = new Map(
+    workflow.nodes.map(node => [node.id, node])
   );
 
-  if (!trigger || trigger.type !== "trigger") {
+  // Check trigger node
+  const trigger = nodesById.get(workflow.triggerNodeId);
+
+  if (
+  !trigger ||
+  !(trigger.type === "trigger" || trigger.type.startsWith("trigger."))
+)  {
     ctx.addIssue({
       code: "custom",
       message: "Invalid triggerNodeId",
@@ -50,20 +67,58 @@ export const workflowSchema = z.object({
     });
   }
 
-  // Check whether every edge references existing nodes
+  const usedBranches = new Set();
+
+  // Validate workflow edges
   for (const edge of workflow.edges) {
-    if (!uniqueIds.has(edge.source)) {
+    const sourceNode = nodesById.get(edge.source);
+    const targetNode = nodesById.get(edge.target);
+
+    if (!sourceNode) {
       ctx.addIssue({
         code: "custom",
         message: `Source node ${edge.source} does not exist`,
         path: ["edges"]
       });
+      continue;
     }
 
-    if (!uniqueIds.has(edge.target)) {
+    if (!targetNode) {
       ctx.addIssue({
         code: "custom",
         message: `Target node ${edge.target} does not exist`,
+        path: ["edges"]
+      });
+    }
+
+    if (
+  sourceNode.type === "condition" ||
+  sourceNode.type === "condition.if"
+)  {
+      if (!edge.sourceHandle) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Condition edge ${edge.id} must have a sourceHandle`,
+          path: ["edges"]
+        });
+        continue;
+      }
+
+      const branchKey = `${edge.source}:${edge.sourceHandle}`;
+
+      if (usedBranches.has(branchKey)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate ${edge.sourceHandle} branch`,
+          path: ["edges"]
+        });
+      }
+
+      usedBranches.add(branchKey);
+    } else if (edge.sourceHandle) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Non-condition node ${edge.source} cannot have a sourceHandle`,
         path: ["edges"]
       });
     }

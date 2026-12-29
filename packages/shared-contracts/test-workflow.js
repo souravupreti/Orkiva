@@ -36,11 +36,17 @@ const validWorkflow = {
   ]
 };
 
+let failedCount = 0;
+
 // Helper function to run tests
 function runTest(testName, workflow, shouldPass) {
   const result = workflowSchema.safeParse(workflow);
 
   const passed = result.success === shouldPass;
+
+  if (!passed) {
+    failedCount++;
+  }
 
   console.log(
     `${passed ? "PASS" : "FAIL"} - ${testName}`
@@ -160,4 +166,59 @@ delete missingVersion.schemaVersion;
 
 runTest("Missing schema version", missingVersion, false);
 
+// Test 11: Dotted node types are valid
+const dottedTypes = {
+  ...validWorkflow,
+  nodes: [
+    {
+      id: "trigger_1",
+      type: "trigger.manual",
+      name: "Manual Trigger",
+      config: {}
+    },
+    {
+      id: "condition_1",
+      type: "condition.if",
+      name: "Check",
+      config: {}
+    },
+    {
+      id: "action_1",
+      type: "action.log",
+      name: "Log",
+      config: { message: "hi" }
+    }
+  ],
+  edges: [
+    { id: "edge_1", source: "trigger_1", target: "condition_1" },
+    { id: "edge_2", source: "condition_1", sourceHandle: "true", target: "action_1" }
+  ]
+};
+
+runTest("Dotted node types are valid", dottedTypes, true);
+
+// Test 12: Whitespace-only node name rejected
+const whitespaceName = {
+  ...validWorkflow,
+  nodes: [
+    { ...validWorkflow.nodes[0], name: "   " },
+    validWorkflow.nodes[1]
+  ]
+};
+
+runTest("Whitespace-only node name rejected", whitespaceName, false);
+
+// Test 13: Empty edge ID rejected
+const emptyEdgeId = {
+  ...validWorkflow,
+  edges: [{ id: "", source: "trigger_1", target: "action_1" }]
+};
+
+runTest("Empty edge ID rejected", emptyEdgeId, false);
+
 console.log("\n===== TESTING COMPLETED =====\n");
+
+if (failedCount > 0) {
+  console.log(`Failed tests: ${failedCount}`);
+  process.exitCode = 1;
+}

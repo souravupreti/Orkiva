@@ -11,6 +11,14 @@ export function getExecutionOrder(workflow) {
 
   // Build graph from edges
   for (const edge of workflow.edges) {
+    if (!adjacencyList.has(edge.source)) {
+      throw new Error(`Source node ${edge.source} does not exist`);
+    }
+
+    if (!indegree.has(edge.target)) {
+      throw new Error(`Target node ${edge.target} does not exist`);
+    }
+
     adjacencyList.get(edge.source).push(edge.target);
 
     indegree.set(
@@ -52,11 +60,8 @@ export function getExecutionOrder(workflow) {
 
   // If some nodes remain, a cycle exists
   if (executionOrder.length !== workflow.nodes.length) {
-    return {
-      success: false,
-      message: "Cycle detected in workflow"
-    };
-  }
+  throw new Error("Cycle detected in workflow");
+}
 
   return {
     success: true,

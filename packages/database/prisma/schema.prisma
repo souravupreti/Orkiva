@@ -1,0 +1,221 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id                  String               @id @default(uuid()) @db.Uuid
+  name                String
+  email               String               @unique
+  passwordHash        String
+  memberships         OrganizationMember[]
+  createdWorkflows    Workflow[]
+  triggeredExecutions WorkflowExecution[]
+  refreshTokens       RefreshToken[]
+  createdCredentials  Credential[]
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+}
+
+model RefreshToken {
+  id                String    @id @default(uuid()) @db.Uuid
+  userId            String    @db.Uuid
+  tokenHash         String    @unique
+  familyId          String    @db.Uuid
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  replacedByTokenId String?   @db.Uuid
+  createdAt         DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([expiresAt])
+}
+
+enum OrganizationRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members     OrganizationMember[]
+  workflows   Workflow[]
+  executions  WorkflowExecution[]
+  credentials      Credential[]
+  schedules        WorkflowSchedule[]
+  workflowVersions WorkflowVersion[]
+}
+
+model Credential {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  createdById    String   @db.Uuid
+  name           String
+  provider       String
+  encryptedData  String
+  iv             String
+  authTag        String
+  keyVersion     Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  createdBy    User         @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model OrganizationMember {
+  id             String           @id @default(uuid()) @db.Uuid
+  userId         String           @db.Uuid
+  organizationId String           @db.Uuid
+  role           OrganizationRole @default(MEMBER)
+  createdAt      DateTime         @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId]) //it is use to avoid to twice a single user 
+  @@index([organizationId])
+}
+
+model Workflow {
+  id             String   @id @default(uuid()) @db.Uuid
+  name           String
+  description    String?
+  definition     Json
+  schemaVersion  Int      @default(1)
+  isActive       Boolean  @default(true)
+  organizationId String   @db.Uuid
+  createdById    String   @db.Uuid
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  createdBy    User                @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  executions   WorkflowExecution[]
+  schedule     WorkflowSchedule?
+  versions     WorkflowVersion[]
+
+  @@index([organizationId, createdAt])
+  @@index([createdById])
+}
+
+model WorkflowVersion {
+  id             String   @id @default(uuid()) @db.Uuid
+  workflowId     String   @db.Uuid
+  organizationId String   @db.Uuid
+  version        Int
+  definition     Json
+  description    String?
+  createdById    String?  @db.Uuid
+  createdAt      DateTime @default(now())
+
+  workflow     Workflow     @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@unique([workflowId, version])
+  @@index([organizationId])
+  @@index([workflowId, version])
+}
+
+model WorkflowSchedule {
+  id              String    @id @default(uuid()) @db.Uuid
+  workflowId      String    @unique @db.Uuid
+  organizationId  String    @db.Uuid
+  cron            String
+  timezone        String    @default("UTC")
+  isEnabled       Boolean   @default(true)
+  bullmqJobKey    String?
+  lastTriggeredAt DateTime?
+  nextRunAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  workflow     Workflow     @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, isEnabled])
+}
+
+enum ExecutionStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum StepStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+  SKIPPED
+}
+
+model WorkflowExecution {
+  id             String          @id @default(uuid()) @db.Uuid
+  workflowId     String          @db.Uuid
+  organizationId String          @db.Uuid
+  triggeredById  String          @db.Uuid
+
+  status         ExecutionStatus @default(PENDING)
+
+  input          Json?
+  output         Json?
+  error          String?
+
+  startedAt      DateTime?
+  completedAt    DateTime?
+
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  workflow     Workflow                @relation(fields: [workflowId], references: [id], onDelete: Restrict)
+  organization Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  triggeredBy  User                    @relation(fields: [triggeredById], references: [id], onDelete: Restrict)
+  steps        WorkflowExecutionStep[]
+
+  @@index([organizationId, createdAt])
+  @@index([workflowId])
+  @@index([triggeredById])
+  @@index([status])
+}
+
+model WorkflowExecutionStep {
+  id          String     @id @default(uuid()) @db.Uuid
+  executionId String     @db.Uuid
+  nodeId      String
+  nodeType    String
+  status      StepStatus @default(PENDING)
+  attempt     Int        @default(1)
+  input       Json?
+  output      Json?
+  error       String?
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  durationMs  Int?
+  createdAt   DateTime   @default(now())
+
+  execution WorkflowExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+
+  @@index([executionId])
+  @@index([executionId, nodeId])
+}
