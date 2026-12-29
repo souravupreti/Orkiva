@@ -1,7 +1,11 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { apiRequest } from "../lib/api.js";
 import { useAuth } from "../context/AuthContext.jsx";
+import {
+  getFriendlyStatusLabel,
+  getFriendlyStepSentence
+} from "../lib/workflow-ui.js";
 
 export default function ExecutionDetailPage() {
   const { id } = useParams();
@@ -11,6 +15,7 @@ export default function ExecutionDetailPage() {
   const [steps, setSteps] = useState([]);
   const [loading, setLoading] = useState(true);
   const [replaying, setReplaying] = useState(false);
+  const [showTechnical, setShowTechnical] = useState(false);
   const [error, setError] = useState("");
 
   const load = useCallback(async () => {
@@ -44,6 +49,39 @@ export default function ExecutionDetailPage() {
     const timer = setInterval(load, 2000);
     return () => clearInterval(timer);
   }, [execution, load]);
+
+  const timelineEntries = useMemo(() => {
+    const items = steps.map((step) => ({
+      key: step.id,
+      nodeId: step.nodeId,
+      nodeType: step.nodeType,
+      status: step.status,
+      output: step.output,
+      error: step.error,
+      durationMs: step.durationMs
+    }));
+
+    // Include skipped conditional branches recorded in executionLogs
+    const seenNodeIds = new Set(items.map((item) => item.nodeId));
+    const logs = execution?.output?.executionLogs;
+    if (Array.isArray(logs)) {
+      logs.forEach((log, idx) => {
+        if (log?.status === "SKIPPED" && !seenNodeIds.has(log.nodeId)) {
+          items.push({
+            key: `skipped-${log.nodeId}-${idx}`,
+            nodeId: log.nodeId,
+            nodeType: log.nodeType,
+            status: "SKIPPED",
+            output: null,
+            error: null,
+            durationMs: null
+          });
+        }
+      });
+    }
+
+    return items;
+  }, [steps, execution]);
 
   const handleCancel = async () => {
     setError("");
@@ -79,10 +117,10 @@ export default function ExecutionDetailPage() {
           <Link to="/executions" className="btn btn-sm">
             ← Back
           </Link>
-          <h1 style={{ fontSize: 20 }}>Execution {id.slice(0, 8)}…</h1>
+          <h1 style={{ fontSize: 20 }}>Run Details</h1>
           {execution && (
             <span className={`badge badge-${execution.status}`}>
-              {execution.status}
+              {getFriendlyStatusLabel(execution.status)}
             </span>
           )}
           {execution?.telemetry?.llmStepCount > 0 && (
@@ -106,7 +144,7 @@ export default function ExecutionDetailPage() {
               disabled={replaying}
               onClick={handleReplay}
             >
-              {replaying ? "Replaying..." : "Replay"}
+              {replaying ? "Replaying..." : "Run Again"}
             </button>
           )}
           {canEditWorkflows &&
@@ -118,7 +156,7 @@ export default function ExecutionDetailPage() {
                 className="btn btn-sm btn-danger"
                 onClick={handleCancel}
               >
-                Cancel Execution
+                Cancel Run
               </button>
             )}
         </div>
@@ -128,25 +166,35 @@ export default function ExecutionDetailPage() {
 
       {execution && (
         <>
+          {/* Plain-English Summary Timeline */}
           <div className="card stack">
             <div className="row space-between">
-              <div className="muted">
-                <strong>Workflow:</strong>{" "}
-                <Link to={`/workflows/${execution.workflowId}`}>
-                  {execution.workflowId}
-                </Link>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16 }}>Summary Timeline</h2>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  <Link to={`/workflows/${execution.workflowId}`}>
+                    Open Workflow
+                  </Link>
+                  {" · "}
+                  Started{" "}
+                  {execution.startedAt
+                    ? new Date(execution.startedAt).toLocaleString()
+                    : "queued"}
+                  {execution.completedAt && (
+                    <>
+                      {" · "}Finished{" "}
+                      {new Date(execution.completedAt).toLocaleString()}
+                    </>
+                  )}
+                </div>
               </div>
-              <div className="muted">
-                <strong>Started:</strong>{" "}
-                {execution.startedAt
-                  ? new Date(execution.startedAt).toLocaleString()
-                  : "—"}
-                {" · "}
-                <strong>Completed:</strong>{" "}
-                {execution.completedAt
-                  ? new Date(execution.completedAt).toLocaleString()
-                  : "—"}
-              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowTechnical((prev) => !prev)}
+              >
+                {showTechnical ? "Hide Technical Details" : "Show Technical Details"}
+              </button>
             </div>
 
             {execution.error && (
@@ -155,63 +203,106 @@ export default function ExecutionDetailPage() {
               </div>
             )}
 
-            <div className="form-field">
-              <label>Input</label>
-              <pre className="json-view">
-                {JSON.stringify(execution.input, null, 2)}
-              </pre>
-            </div>
-
-            <div className="form-field">
-              <label>Output</label>
-              <pre className="json-view">
-                {JSON.stringify(execution.output, null, 2)}
-              </pre>
-            </div>
+            {timelineEntries.length === 0 ? (
+              <div className="muted">Waiting for steps to start...</div>
+            ) : (
+              <div className="timeline">
+                {timelineEntries.map((entry) => (
+                  <div key={entry.key} className="timeline-item">
+                    <span className={`timeline-dot ${entry.status}`} />
+                    <div style={{ flex: 1 }}>
+                      <div className="row space-between">
+                        <div style={{ fontSize: 14 }}>
+                          <strong>{getFriendlyStatusLabel(entry.status)}</strong>
+                          {" · "}
+                          {getFriendlyStepSentence(entry)}
+                        </div>
+                        {entry.durationMs !== null && (
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            {entry.durationMs}ms
+                          </span>
+                        )}
+                      </div>
+                      {entry.error && (
+                        <div
+                          className="muted"
+                          style={{ color: "var(--danger)", fontSize: 12, marginTop: 4 }}
+                        >
+                          {entry.error}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
-          <h2 style={{ margin: "12px 0 4px", fontSize: 17 }}>
-            Step Logs ({steps.length})
-          </h2>
-
-          {steps.length === 0 ? (
-            <div className="card muted">No step logs recorded yet.</div>
-          ) : (
+          {/* Expandable Raw Technical Details */}
+          {showTechnical && (
             <div className="stack">
-              {steps.map((step) => (
-                <div key={step.id} className="card stack">
-                  <div className="row space-between">
-                    <div className="row">
-                      <strong>{step.nodeId}</strong>
-                      <span className="muted">({step.nodeType})</span>
-                      <span className={`badge badge-${step.status}`}>
-                        {step.status}
-                      </span>
-                    </div>
-                    <div className="muted">
-                      Attempt {step.attempt} ·{" "}
-                      {step.durationMs !== null ? `${step.durationMs}ms` : "—"}
-                    </div>
-                  </div>
-                  {step.error && (
-                    <div className="alert alert-error" style={{ marginBottom: 0 }}>
-                      {step.error}
-                    </div>
-                  )}
-                  <div className="form-field">
-                    <label>Input</label>
-                    <pre className="json-view">
-                      {JSON.stringify(step.input, null, 2)}
-                    </pre>
-                  </div>
-                  <div className="form-field">
-                    <label>Output</label>
-                    <pre className="json-view">
-                      {JSON.stringify(step.output, null, 2)}
-                    </pre>
-                  </div>
+              <div className="card stack">
+                <h3 style={{ margin: 0, fontSize: 15 }}>
+                  Raw Execution Payload (ID: {id})
+                </h3>
+                <div className="form-field">
+                  <label>Input</label>
+                  <pre className="json-view">
+                    {JSON.stringify(execution.input, null, 2)}
+                  </pre>
                 </div>
-              ))}
+                <div className="form-field">
+                  <label>Output</label>
+                  <pre className="json-view">
+                    {JSON.stringify(execution.output, null, 2)}
+                  </pre>
+                </div>
+              </div>
+
+              <h2 style={{ margin: "4px 0 0", fontSize: 16 }}>
+                Technical Step Logs ({steps.length})
+              </h2>
+
+              {steps.length === 0 ? (
+                <div className="card muted">No step logs recorded yet.</div>
+              ) : (
+                <div className="stack">
+                  {steps.map((step) => (
+                    <div key={step.id} className="card stack">
+                      <div className="row space-between">
+                        <div className="row">
+                          <strong>{step.nodeId}</strong>
+                          <span className="muted">({step.nodeType})</span>
+                          <span className={`badge badge-${step.status}`}>
+                            {step.status}
+                          </span>
+                        </div>
+                        <div className="muted">
+                          Attempt {step.attempt} ·{" "}
+                          {step.durationMs !== null ? `${step.durationMs}ms` : "—"}
+                        </div>
+                      </div>
+                      {step.error && (
+                        <div className="alert alert-error" style={{ marginBottom: 0 }}>
+                          {step.error}
+                        </div>
+                      )}
+                      <div className="form-field">
+                        <label>Input</label>
+                        <pre className="json-view">
+                          {JSON.stringify(step.input, null, 2)}
+                        </pre>
+                      </div>
+                      <div className="form-field">
+                        <label>Output</label>
+                        <pre className="json-view">
+                          {JSON.stringify(step.output, null, 2)}
+                        </pre>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </>

@@ -500,3 +500,101 @@ pre.json-view {
     grid-template-columns: 1fr;
   }
 }
+
+/* Simple / Developer toggle & variable chips */
+.mode-toggle {
+  display: inline-flex;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mode-toggle button {
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.mode-toggle button.active {
+  background: var(--surface);
+  color: var(--primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.var-chip {
+  border: 1px solid #c7d2fe;
+  background: #eef2ff;
+  color: #3730a3;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.var-chip:hover:not(:disabled) {
+  background: #e0e7ff;
+}
+
+.var-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Execution summary timeline */
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.timeline-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.timeline-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  margin-top: 5px;
+  flex-shrink: 0;
+  background: #94a3b8;
+}
+
+.timeline-dot.COMPLETED,
+.timeline-dot.SUCCESS {
+  background: var(--success);
+}
+
+.timeline-dot.FAILED {
+  background: var(--danger);
+}
+
+.timeline-dot.RUNNING {
+  background: var(--info);
+}
+
+.timeline-dot.SKIPPED,
+.timeline-dot.CANCELLED {
+  background: #cbd5e1;
+}
