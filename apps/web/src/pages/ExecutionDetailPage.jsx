@@ -1,10 +1,14 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams, Link, useNavigate } from "react-router-dom";
-import { apiRequest } from "../lib/api.js";
+import { apiRequest, computeBackoffDelayMs } from "../lib/api.js";
 import { useAuth } from "../context/AuthContext.jsx";
+
+const BASE_POLL_MS = 3000;
 import {
   getFriendlyStatusLabel,
-  getFriendlyStepSentence
+  getFriendlyStepSentence,
+  getFriendlyNodeMeta,
+  groupTimelineEntries
 } from "../lib/workflow-ui.js";
 
 export default function ExecutionDetailPage() {
@@ -16,20 +20,54 @@ export default function ExecutionDetailPage() {
   const [loading, setLoading] = useState(true);
   const [replaying, setReplaying] = useState(false);
   const [showTechnical, setShowTechnical] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState(() => new Set());
   const [error, setError] = useState("");
+  const inFlightRef = useRef(false);
+  const backoffAttemptRef = useRef(0);
+  const retryAfterRef = useRef(null);
+  const abortRef = useRef(null);
 
-  const load = useCallback(async () => {
+  const toggleGroup = (key) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const load = useCallback(async ({ silent = false } = {}) => {
+    if (inFlightRef.current && silent) return;
+    inFlightRef.current = true;
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
       const [exRes, stepsRes] = await Promise.all([
-        apiRequest(`/executions/${id}`),
-        apiRequest(`/executions/${id}/steps`)
+        apiRequest(`/executions/${id}`, { signal: controller.signal }),
+        apiRequest(`/executions/${id}/steps`, { signal: controller.signal })
       ]);
       setExecution(exRes.data);
       setSteps(stepsRes.data || []);
+      backoffAttemptRef.current = 0;
+      retryAfterRef.current = null;
       setError("");
     } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (err?.status === 429) {
+        retryAfterRef.current = err.retryAfterMs || null;
+        backoffAttemptRef.current = Math.min(backoffAttemptRef.current + 1, 5);
+        return; // Debounced toast notifies user
+      }
       setError(err.message);
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, [id]);
@@ -37,8 +75,12 @@ export default function ExecutionDetailPage() {
   useEffect(() => {
     setLoading(true);
     load();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
+  // Non-overlapping, visibility-aware polling with 429 exponential backoff + jitter
   useEffect(() => {
     if (
       !execution ||
@@ -46,8 +88,42 @@ export default function ExecutionDetailPage() {
     ) {
       return;
     }
-    const timer = setInterval(load, 2000);
-    return () => clearInterval(timer);
+
+    let cancelled = false;
+    let timer = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay =
+        backoffAttemptRef.current > 0
+          ? computeBackoffDelayMs(backoffAttemptRef.current - 1, retryAfterRef.current)
+          : BASE_POLL_MS;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        if (document.hidden || inFlightRef.current) {
+          scheduleNext();
+          return;
+        }
+        await load({ silent: true });
+        scheduleNext();
+      }, delay);
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && !cancelled && !inFlightRef.current) {
+        if (timer) clearTimeout(timer);
+        load({ silent: true }).finally(scheduleNext);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [execution, load]);
 
   const timelineEntries = useMemo(() => {
@@ -82,6 +158,11 @@ export default function ExecutionDetailPage() {
 
     return items;
   }, [steps, execution]);
+
+  const groupedTimeline = useMemo(
+    () => groupTimelineEntries(timelineEntries),
+    [timelineEntries]
+  );
 
   const handleCancel = async () => {
     setError("");
@@ -203,37 +284,111 @@ export default function ExecutionDetailPage() {
               </div>
             )}
 
-            {timelineEntries.length === 0 ? (
+            {groupedTimeline.length === 0 ? (
               <div className="muted">Waiting for steps to start...</div>
             ) : (
               <div className="timeline">
-                {timelineEntries.map((entry) => (
-                  <div key={entry.key} className="timeline-item">
-                    <span className={`timeline-dot ${entry.status}`} />
-                    <div style={{ flex: 1 }}>
-                      <div className="row space-between">
-                        <div style={{ fontSize: 14 }}>
-                          <strong>{getFriendlyStatusLabel(entry.status)}</strong>
-                          {" · "}
-                          {getFriendlyStepSentence(entry)}
+                {groupedTimeline.map((row) => {
+                  if (row.kind === "single") {
+                    const entry = row.entry;
+                    return (
+                      <div key={row.key} className="timeline-item">
+                        <span className={`timeline-dot ${entry.status}`} />
+                        <div style={{ flex: 1 }}>
+                          <div className="row space-between">
+                            <div style={{ fontSize: 14 }}>
+                              <strong>{getFriendlyStatusLabel(entry.status)}</strong>
+                              {" · "}
+                              {getFriendlyStepSentence(entry)}
+                            </div>
+                            {entry.durationMs !== null && (
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                {entry.durationMs}ms
+                              </span>
+                            )}
+                          </div>
+                          {entry.error && (
+                            <div
+                              className="muted"
+                              style={{ color: "var(--danger)", fontSize: 12, marginTop: 4 }}
+                            >
+                              {entry.error}
+                            </div>
+                          )}
                         </div>
-                        {entry.durationMs !== null && (
-                          <span className="muted" style={{ fontSize: 12 }}>
-                            {entry.durationMs}ms
-                          </span>
-                        )}
                       </div>
-                      {entry.error && (
+                    );
+                  }
+
+                  const isExpanded = expandedGroups.has(row.key);
+                  const stepLabel = getFriendlyNodeMeta(row.nodeType, row.nodeId).label;
+                  const summaryText =
+                    row.failedCount > 0
+                      ? `Repeated ${row.count} times (${row.completedCount} completed, ${row.failedCount} failed)`
+                      : `Repeated ${row.count} times`;
+
+                  return (
+                    <div key={row.key} className="timeline-item" style={{ flexDirection: "column", gap: 8 }}>
+                      <div className="row space-between" style={{ width: "100%" }}>
+                        <div className="row" style={{ gap: 10 }}>
+                          <span className={`timeline-dot ${row.status}`} style={{ marginTop: 0 }} />
+                          <div style={{ fontSize: 14 }}>
+                            <strong>{getFriendlyStatusLabel(row.status)}</strong>
+                            {" · "}
+                            {stepLabel} — {summaryText}
+                          </div>
+                        </div>
+                        <div className="row" style={{ gap: 8 }}>
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            {row.totalDurationMs}ms total
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => toggleGroup(row.key)}
+                          >
+                            {isExpanded ? "Hide items" : `Expand ${row.count} items`}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
                         <div
-                          className="muted"
-                          style={{ color: "var(--danger)", fontSize: 12, marginTop: 4 }}
+                          className="stack"
+                          style={{
+                            width: "100%",
+                            gap: 6,
+                            paddingLeft: 18,
+                            borderLeft: "2px solid var(--border)"
+                          }}
                         >
-                          {entry.error}
+                          {row.items.map((item, idx) => (
+                            <div key={item.key} className="row space-between" style={{ fontSize: 13 }}>
+                              <div>
+                                <span className="muted" style={{ marginRight: 6 }}>
+                                  #{idx + 1}
+                                </span>
+                                <strong>{getFriendlyStatusLabel(item.status)}</strong>
+                                {" · "}
+                                {getFriendlyStepSentence(item)}
+                                {item.error && (
+                                  <span style={{ color: "var(--danger)", marginLeft: 6 }}>
+                                    ({item.error})
+                                  </span>
+                                )}
+                              </div>
+                              {item.durationMs !== null && (
+                                <span className="muted" style={{ fontSize: 12 }}>
+                                  {item.durationMs}ms
+                                </span>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

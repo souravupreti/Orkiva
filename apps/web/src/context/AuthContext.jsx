@@ -56,10 +56,14 @@ export function AuthProvider({ children }) {
       const me = await apiRequest("/auth/me", { skipOrg: true });
       setUser(me.user);
       await loadOrganizations();
-    } catch {
-      clearSessionStorage();
-      setUser(null);
-      setOrganizations([]);
+    } catch (err) {
+      // Only clear session on genuine auth failures (401/403).
+      // NEVER log users out on 429 rate-limits or transient 5xx responses.
+      if (err?.status === 401 || err?.status === 403) {
+        clearSessionStorage();
+        setUser(null);
+        setOrganizations([]);
+      }
     } finally {
       setLoading(false);
     }

@@ -52,20 +52,19 @@ export const applyConnectorResponseTransform = (data, transform = "json") => {
   return data;
 };
 
-const resolveAuthInjection = async ({
+const loadVaultCredential = async ({
   authType,
   credentialId,
   organizationId,
-  headers,
-  urlObj,
   credentialLoader
 }) => {
-  if (!authType || authType === "none") {
-    return { secretToScrub: null };
-  }
+  const requiresAuth = Boolean(authType && authType !== "none");
 
   if (!credentialId) {
-    throw new Error(`credentialId is required for connector authType "${authType}"`);
+    if (requiresAuth) {
+      throw new Error(`credentialId is required for connector authType "${authType}"`);
+    }
+    return { vaultData: {}, secretToScrub: null };
   }
 
   if (!organizationId) {
@@ -75,37 +74,64 @@ const resolveAuthInjection = async ({
   const credential = await credentialLoader(credentialId, organizationId);
   const data = credential?.data ?? {};
 
-  if (authType === "bearer" || authType === "oauth2") {
-    const token = data.accessToken ?? data.token ?? data.bearerToken;
+  const secretCandidate =
+    data.accessToken ?? data.token ?? data.bearerToken ?? data.apiKey ?? null;
+  const secretToScrub =
+    typeof secretCandidate === "string" && secretCandidate.trim()
+      ? secretCandidate.trim()
+      : null;
+
+  return { vaultData: data, secretToScrub };
+};
+
+const resolveAuthInjection = ({
+  authType,
+  vaultData = {},
+  headers,
+  urlObj
+}) => {
+  if (!authType || authType === "none") {
+    return;
+  }
+
+  const normalizedAuth = authType === "http_bearer" ? "bearer" : authType;
+
+  if (normalizedAuth === "bearer" || normalizedAuth === "oauth2") {
+    const token =
+      vaultData.accessToken ?? vaultData.token ?? vaultData.bearerToken;
     if (typeof token === "string" && token.trim()) {
-      headers.Authorization = `Bearer ${token}`;
-      return { secretToScrub: token };
+      headers.Authorization = `Bearer ${token.trim()}`;
+      return;
     }
-    if (authType === "oauth2" && typeof data.apiKey === "string" && data.apiKey.trim()) {
-      urlObj.searchParams.set("key", data.apiKey.trim());
-      return { secretToScrub: data.apiKey.trim() };
+    if (
+      normalizedAuth === "oauth2" &&
+      typeof vaultData.apiKey === "string" &&
+      vaultData.apiKey.trim()
+    ) {
+      urlObj.searchParams.set("key", vaultData.apiKey.trim());
+      return;
     }
     throw new Error(
-      authType === "oauth2"
+      normalizedAuth === "oauth2"
         ? 'Credential is missing accessToken/token (or fallback apiKey) for authType "oauth2"'
         : `Credential is missing token/accessToken for authType "${authType}"`
     );
   }
 
-  if (authType === "api_key") {
-    const apiKey = data.apiKey ?? data.token;
+  if (normalizedAuth === "api_key") {
+    const apiKey = vaultData.apiKey ?? vaultData.token;
     if (typeof apiKey !== "string" || !apiKey.trim()) {
       throw new Error('Credential is missing apiKey/token for authType "api_key"');
     }
 
-    if (typeof data.queryParam === "string" && data.queryParam.trim()) {
-      urlObj.searchParams.set(data.queryParam.trim(), apiKey);
-      return { secretToScrub: apiKey };
+    if (typeof vaultData.queryParam === "string" && vaultData.queryParam.trim()) {
+      urlObj.searchParams.set(vaultData.queryParam.trim(), apiKey.trim());
+      return;
     }
 
     const headerName =
-      typeof data.headerName === "string" && data.headerName.trim()
-        ? data.headerName.trim()
+      typeof vaultData.headerName === "string" && vaultData.headerName.trim()
+        ? vaultData.headerName.trim()
         : "x-api-key";
     if (
       BLOCKED_HEADER_KEYS.has(headerName.toLowerCase()) ||
@@ -114,8 +140,8 @@ const resolveAuthInjection = async ({
       throw new Error("Invalid credential header name");
     }
 
-    headers[headerName] = apiKey;
-    return { secretToScrub: apiKey };
+    headers[headerName] = apiKey.trim();
+    return;
   }
 
   throw new Error(`Unsupported connector authType: ${authType}`);
@@ -145,7 +171,6 @@ const resolveConnectorConfigFields = (blueprint, rawConfig = {}) => {
     }
   }
 
-  // Allow extra non-reserved fields cleanly without clobbering prototype keys
   for (const [key, val] of Object.entries(rawConfig)) {
     if (!BLOCKED_KEYS.has(key) && !Object.hasOwn(resolved, key)) {
       resolved[key] = val;
@@ -177,61 +202,70 @@ export const connectorNode = {
     const template = blueprint.requestTemplate || {};
     const fieldValues = resolveConnectorConfigFields(blueprint, config.config);
 
-    // Expose {{config.<field>}} alongside {{trigger.*}}, {{steps.*}}, and {{item.*}}
-    const scope = {
-      ...context,
-      config: interpolateObject(fieldValues, context)
-    };
-
-    const rawUrl = interpolateTemplate(template.url, scope);
-    const urlObj = await validateUrl(rawUrl);
-
-    if (template.query && typeof template.query === "object") {
-      for (const [key, val] of Object.entries(template.query)) {
-        if (BLOCKED_KEYS.has(key)) continue;
-        const resolvedVal = interpolateTemplate(String(val), scope);
-        if (resolvedVal !== "") {
-          urlObj.searchParams.set(key, resolvedVal);
-        }
-      }
-    }
-
-    const headers = {};
-    if (template.headers && typeof template.headers === "object") {
-      for (const [key, val] of Object.entries(template.headers)) {
-        if (BLOCKED_KEYS.has(key) || BLOCKED_HEADER_KEYS.has(key.toLowerCase())) {
-          continue;
-        }
-        headers[key] = interpolateTemplate(String(val), scope);
-      }
-    }
-
-    const { secretToScrub } = await resolveAuthInjection({
+    const { vaultData, secretToScrub } = await loadVaultCredential({
       authType: blueprint.authType,
       credentialId: config.credentialId,
       organizationId: runtime.organizationId,
-      headers,
-      urlObj,
       credentialLoader
     });
 
-    const method = (template.method || "GET").toUpperCase();
-    const hasBody =
-      template.bodyTemplate !== undefined && method !== "GET" && method !== "DELETE";
-
-    let body;
-    if (hasBody) {
-      const resolvedBody = interpolateObject(template.bodyTemplate, scope);
-      body =
-        typeof resolvedBody === "string"
-          ? resolvedBody
-          : JSON.stringify(resolvedBody);
-      if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
-        headers["Content-Type"] = "application/json";
-      }
-    }
+    const baseScope = {
+      ...context,
+      vault: vaultData
+    };
 
     try {
+      const scope = {
+        ...baseScope,
+        config: interpolateObject(fieldValues, baseScope)
+      };
+
+      const rawUrl = interpolateTemplate(template.url, scope);
+      const urlObj = await validateUrl(rawUrl);
+
+      if (template.query && typeof template.query === "object") {
+        for (const [key, val] of Object.entries(template.query)) {
+          if (BLOCKED_KEYS.has(key)) continue;
+          const resolvedVal = interpolateTemplate(String(val), scope);
+          if (resolvedVal !== "") {
+            urlObj.searchParams.set(key, resolvedVal);
+          }
+        }
+      }
+
+      const headers = {};
+      if (template.headers && typeof template.headers === "object") {
+        for (const [key, val] of Object.entries(template.headers)) {
+          if (BLOCKED_KEYS.has(key) || BLOCKED_HEADER_KEYS.has(key.toLowerCase())) {
+            continue;
+          }
+          headers[key] = interpolateTemplate(String(val), scope);
+        }
+      }
+
+      resolveAuthInjection({
+        authType: blueprint.authType,
+        vaultData,
+        headers,
+        urlObj
+      });
+
+      const method = (template.method || "GET").toUpperCase();
+      const hasBody =
+        template.bodyTemplate !== undefined && method !== "GET" && method !== "DELETE";
+
+      let body;
+      if (hasBody) {
+        const resolvedBody = interpolateObject(template.bodyTemplate, scope);
+        body =
+          typeof resolvedBody === "string"
+            ? resolvedBody
+            : JSON.stringify(resolvedBody);
+        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+          headers["Content-Type"] = "application/json";
+        }
+      }
+
       const response = await fetchImpl(urlObj.toString(), {
         method,
         headers,
@@ -240,16 +274,10 @@ export const connectorNode = {
         signal: AbortSignal.timeout(config.timeoutMs || 10000)
       });
 
-      const contentType = response.headers?.get?.("content-type") || "";
       const rawText = await response.text();
       let parsedBody = rawText;
-      if (contentType.includes("application/json") && rawText) {
-        try {
-          parsedBody = JSON.parse(rawText);
-        } catch {
-          parsedBody = rawText;
-        }
-      } else if (rawText) {
+
+      if (rawText) {
         try {
           parsedBody = JSON.parse(rawText);
         } catch {
@@ -258,7 +286,7 @@ export const connectorNode = {
       }
 
       if (!response.ok) {
-        const snippet = scrubSecret(String(rawText).slice(0, 250), secretToScrub);
+        const snippet = scrubSecret(String(rawText), secretToScrub).slice(0, 250);
         throw new Error(
           `Connector "${config.slug}" failed (${response.status}): ${snippet}`
         );

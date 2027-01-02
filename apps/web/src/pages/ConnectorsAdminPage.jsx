@@ -115,13 +115,14 @@ export default function ConnectorsAdminPage() {
   const [formError, setFormError] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal) => {
     setLoading(true);
     setError("");
     try {
-      const res = await apiRequest("/admin/connectors");
+      const res = await apiRequest("/admin/connectors", { signal });
       setConnectors(res.data || []);
     } catch (err) {
+      if (err?.name === "AbortError" || err?.status === 429) return;
       setError(err.message);
     } finally {
       setLoading(false);
@@ -130,10 +131,11 @@ export default function ConnectorsAdminPage() {
 
   useEffect(() => {
     if (activeOrg?.id && canManageOrg) {
-      load();
-    } else {
-      setLoading(false);
+      const controller = new AbortController();
+      load(controller.signal);
+      return () => controller.abort();
     }
+    setLoading(false);
   }, [activeOrg?.id, canManageOrg, load]);
 
   if (!canManageOrg) {

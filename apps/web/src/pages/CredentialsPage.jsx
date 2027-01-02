@@ -27,13 +27,14 @@ export default function CredentialsPage() {
     }
   };
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal) => {
     setLoading(true);
     setError("");
     try {
-      const res = await apiRequest("/credentials");
+      const res = await apiRequest("/credentials", { signal });
       setCredentials(res.data || []);
     } catch (err) {
+      if (err?.name === "AbortError" || err?.status === 429) return;
       setError(err.message);
     } finally {
       setLoading(false);
@@ -41,7 +42,10 @@ export default function CredentialsPage() {
   }, []);
 
   useEffect(() => {
-    if (activeOrg?.id) load();
+    if (!activeOrg?.id) return;
+    const controller = new AbortController();
+    load(controller.signal);
+    return () => controller.abort();
   }, [activeOrg?.id, load]);
 
   const handleCreate = async (e) => {

@@ -199,7 +199,7 @@ export default function SimpleNodeInspector({
             placeholder="sales@example.com"
           />
           <VariableChips
-            chips={chips.filter((c) => c.label === "Email")}
+            chips={chips.filter((c) => c.token.toLowerCase().includes("email"))}
             disabled={!canEdit}
             onInsert={(token) => patch({ to: token })}
           />
@@ -214,7 +214,7 @@ export default function SimpleNodeInspector({
             placeholder="New customer update"
           />
           <VariableChips
-            chips={chips.slice(0, 4)}
+            chips={chips.slice(0, 6)}
             disabled={!canEdit}
             onInsert={(token) => appendToken("subject", token)}
           />
@@ -505,7 +505,7 @@ export default function SimpleNodeInspector({
             placeholder="steps.http_1.data"
           />
           <VariableChips
-            chips={chips.filter((c) => !c.token.includes("loop.index"))}
+            chips={chips}
             disabled={!canEdit}
             onInsert={(token) =>
               patch({ itemsPath: token.replace(/^\{\{|\}\}$/g, "").trim() })

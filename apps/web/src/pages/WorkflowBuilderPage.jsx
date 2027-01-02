@@ -4,6 +4,7 @@ import {
   ReactFlow,
   Background,
   Controls,
+  Panel,
   addEdge,
   useNodesState,
   useEdgesState
@@ -16,7 +17,8 @@ import {
   formatFriendlyCanvasLabel,
   extractTriggerInputFields,
   buildPayloadFromFields,
-  buildVariableChips
+  buildVariableChips,
+  computeLeftToRightLayout
 } from "../lib/workflow-ui.js";
 
 const formatEdgeLabel = (sourceHandle, uiMode) => {
@@ -116,9 +118,15 @@ export default function WorkflowBuilderPage() {
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
   const detectedRunFields = useMemo(() => extractTriggerInputFields(nodes), [nodes]);
   const variableChips = useMemo(
-    () => buildVariableChips(nodes, selectedNodeId),
-    [nodes, selectedNodeId]
+    () => buildVariableChips(nodes, selectedNodeId, edges, connectors),
+    [nodes, selectedNodeId, edges, connectors]
   );
+
+  const handleAutoLayout = useCallback(() => {
+    setNodes((nds) => computeLeftToRightLayout(nds, edges, triggerNodeId));
+    setError("");
+    setMessage("Layout arranged left-to-right. Click Save to persist.");
+  }, [edges, triggerNodeId, setNodes]);
 
   // Sync labels when toggling Simple <-> Developer or changing triggerNodeId
   useEffect(() => {
@@ -672,6 +680,18 @@ export default function WorkflowBuilderPage() {
           >
             <Background />
             <Controls />
+            <Panel position="top-right">
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ background: "var(--surface)", boxShadow: "var(--shadow)" }}
+                disabled={!canEditWorkflows || nodes.length === 0}
+                onClick={handleAutoLayout}
+                title="Arrange connected steps cleanly from left to right"
+              >
+                Auto Layout
+              </button>
+            </Panel>
           </ReactFlow>
         </div>
 

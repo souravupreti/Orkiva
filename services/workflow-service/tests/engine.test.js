@@ -1746,6 +1746,258 @@ describe("Admin Connector Registry & action.connector (Phase 1)", () => {
     assert.equal(JSON.stringify(result).includes(secretToken), false);
   });
 
+  it("interpolates {{vault.token}} in url/query/headers/bodyTemplate for authType 'none', 'http_bearer', and 'api_key', and scrubs secrets on errors", async () => {
+    const secretToken = "123456789:AAFakeTelegramBotToken_DoNotLeak999";
+    const orgId = "22222222-2222-4222-8222-222222222222";
+    const credId = "11111111-1111-4111-8111-111111111111";
+
+    const makeBlueprint = (authType) => ({
+      slug: "telegram-send-message",
+      name: "Telegram – Send Message",
+      isActive: true,
+      authType,
+      inputFields: [
+        { key: "chatId", label: "Chat ID", required: true },
+        { key: "text", label: "Post Content", required: true }
+      ],
+      requestTemplate: {
+        method: "POST",
+        url: "https://api.telegram.org/bot{{vault.token}}/sendMessage",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Trace-Bot": "tg-{{vault.token}}"
+        },
+        query: { debugToken: "{{vault.token}}" },
+        bodyTemplate: {
+          chat_id: "{{config.chatId}}",
+          text: "{{config.text}}",
+          parse_mode: "HTML"
+        }
+      },
+      responseTransform: "json"
+    });
+
+    // 1. authType: "none" with credentialId still loads vault once and interpolates {{vault.token}}
+    let credCalls = 0;
+    let capturedUrl;
+    let capturedHeaders;
+    let capturedBody;
+    const noneRes = await connectorNode.execute(
+      {
+        slug: "telegram-send-message",
+        credentialId: credId,
+        config: { chatId: "@my_daily_posts9", text: "{{item.content}}" },
+        timeoutMs: 5000
+      },
+      { item: { content: "Hello Telegram!" } },
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => makeBlueprint("none"),
+        credentialLoader: async () => {
+          credCalls++;
+          return { data: { token: secretToken } };
+        },
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (url, init) => {
+          capturedUrl = url;
+          capturedHeaders = init.headers;
+          capturedBody = JSON.parse(init.body);
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true, result: { message_id: 42 } })
+          };
+        }
+      }
+    );
+
+    assert.equal(credCalls, 1);
+    assert.equal(
+      capturedUrl,
+      `https://api.telegram.org/bot${secretToken}/sendMessage?debugToken=${encodeURIComponent(secretToken)}`
+    );
+    assert.equal(capturedHeaders["X-Trace-Bot"], `tg-${secretToken}`);
+    assert.equal(capturedHeaders.Authorization, undefined);
+    assert.deepEqual(capturedBody, {
+      chat_id: "@my_daily_posts9",
+      text: "Hello Telegram!",
+      parse_mode: "HTML"
+    });
+    assert.equal(noneRes.ok, true);
+
+    // 2. authType: "http_bearer" normalizes to Bearer header AND still exposes {{vault.token}}
+    let bearerCalls = 0;
+    let bearerUrl;
+    let bearerHeaders;
+    await connectorNode.execute(
+      {
+        slug: "telegram-send-message",
+        credentialId: credId,
+        config: { chatId: "@my_daily_posts9", text: "Hi" },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => makeBlueprint("http_bearer"),
+        credentialLoader: async () => {
+          bearerCalls++;
+          return { data: { token: secretToken } };
+        },
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (url, init) => {
+          bearerUrl = url;
+          bearerHeaders = init.headers;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true })
+          };
+        }
+      }
+    );
+    assert.equal(bearerCalls, 1);
+    assert.match(bearerUrl, new RegExp(`/bot${secretToken}/sendMessage`));
+    assert.equal(bearerHeaders.Authorization, `Bearer ${secretToken}`);
+
+    // 3. authType: "api_key" (current DB blueprint) interpolates {{vault.token}} cleanly
+    let apiKeyUrl;
+    await connectorNode.execute(
+      {
+        slug: "telegram-send-message",
+        credentialId: credId,
+        config: { chatId: "@my_daily_posts9", text: "Hi" },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => makeBlueprint("api_key"),
+        credentialLoader: async () => ({ data: { token: secretToken } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (url) => {
+          apiKeyUrl = url;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true })
+          };
+        }
+      }
+    );
+    assert.match(apiKeyUrl, new RegExp(`/bot${secretToken}/sendMessage`));
+
+    // 4. Scrubs raw bot token on HTTP error response, fetch throw, and URL validation error
+    await assert.rejects(
+      () =>
+        connectorNode.execute(
+          {
+            slug: "telegram-send-message",
+            credentialId: credId,
+            config: { chatId: "@my_daily_posts9", text: "Hi" },
+            timeoutMs: 5000
+          },
+          {},
+          {
+            organizationId: orgId,
+            blueprintLoader: async () => makeBlueprint("none"),
+            credentialLoader: async () => ({ data: { token: secretToken } }),
+            urlValidator: async (u) => new URL(u),
+            fetchImpl: async () => ({
+              ok: false,
+              status: 404,
+              headers: { get: () => "application/json" },
+              text: async () => `{"ok":false,"description":"Not Found for ${secretToken}"}`
+            })
+          }
+        ),
+      (err) => {
+        assert.equal(err.message.includes(secretToken), false);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        connectorNode.execute(
+          {
+            slug: "telegram-send-message",
+            credentialId: credId,
+            config: { chatId: "@my_daily_posts9", text: "Hi" },
+            timeoutMs: 5000
+          },
+          {},
+          {
+            organizationId: orgId,
+            blueprintLoader: async () => makeBlueprint("http_bearer"),
+            credentialLoader: async () => ({ data: { token: secretToken } }),
+            urlValidator: async (u) => {
+              throw new Error(`Invalid HTTP URL: ${u}`);
+            },
+            fetchImpl: async () => {
+              throw new Error("should not reach fetch");
+            }
+          }
+        ),
+      (err) => {
+        assert.equal(err.message.includes(secretToken), false);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        connectorNode.execute(
+          {
+            slug: "telegram-send-message",
+            credentialId: credId,
+            config: { chatId: "@my_daily_posts9", text: "Hi" },
+            timeoutMs: 5000
+          },
+          {},
+          {
+            organizationId: orgId,
+            blueprintLoader: async () => makeBlueprint("none"),
+            credentialLoader: async () => ({ data: { token: secretToken } }),
+            urlValidator: async (u) => new URL(u),
+            fetchImpl: async (url) => {
+              throw new Error(`Network failure calling ${url}`);
+            }
+          }
+        ),
+      (err) => {
+        assert.equal(err.message.includes(secretToken), false);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    // 5. Missing organizationId with credentialId and authType "none" throws clearly
+    await assert.rejects(
+      () =>
+        connectorNode.execute(
+          {
+            slug: "telegram-send-message",
+            credentialId: credId,
+            config: { chatId: "@my_daily_posts9", text: "Hi" },
+            timeoutMs: 5000
+          },
+          {},
+          {
+            blueprintLoader: async () => makeBlueprint("none"),
+            credentialLoader: async () => ({ data: { token: secretToken } }),
+            urlValidator: async (u) => new URL(u)
+          }
+        ),
+      /Organization context is required/
+    );
+  });
+
   it("enforces OWNER/ADMIN RBAC guard for admin connector routes", async () => {
     const { prisma } = await import("@orkiva/database");
     const origFindUnique = prisma.organizationMember.findUnique;
@@ -1984,5 +2236,178 @@ describe("Admin Connector Registry & action.connector (Phase 1)", () => {
     assert.match(summary, /req:\[spreadsheetId,range\]/);
     const prompt = buildGeneratorSystemPrompt([GOOGLE_SHEETS_GET_ROWS_BLUEPRINT]);
     assert.ok(prompt.length < 2600, `Prompt too large: ${prompt.length} chars`);
+  });
+
+  it("computes left-to-right auto layout, schema-aware loop chips, and grouped loop timeline entries", async () => {
+    const {
+      computeLeftToRightLayout,
+      buildVariableChips,
+      groupTimelineEntries
+    } = await import("../../../apps/web/src/lib/workflow-ui.js");
+
+    const nodes = [
+      { id: "t1", position: { x: 0, y: 0 }, data: { nodeType: "trigger.schedule", name: "Daily", config: {} } },
+      { id: "c1", position: { x: 0, y: 0 }, data: { nodeType: "action.connector", name: "Sheets", config: { slug: "google-sheets-get-rows" } } },
+      { id: "l1", position: { x: 0, y: 0 }, data: { nodeType: "logic.loop", name: "Loop", config: { itemsPath: "steps.c1.body", itemAlias: "item" } } },
+      { id: "m1", position: { x: 0, y: 0 }, data: { nodeType: "action.send_email", name: "Email", config: {} } }
+    ];
+    const edges = [
+      { id: "e1", source: "t1", target: "c1" },
+      { id: "e2", source: "c1", target: "l1" },
+      { id: "e3", source: "l1", target: "m1" }
+    ];
+
+    // 1. Left-to-right positions strictly increase along X
+    const laidOut = computeLeftToRightLayout(nodes, edges, "t1");
+    assert.ok(laidOut[0].position.x < laidOut[1].position.x);
+    assert.ok(laidOut[1].position.x < laidOut[2].position.x);
+    assert.ok(laidOut[2].position.x < laidOut[3].position.x);
+
+    // 2. Inside logic.loop: shows upstream connector source chip, NOT generic Customer/Message
+    const loopChips = buildVariableChips(nodes, "l1", edges, []);
+    assert.deepEqual(loopChips.map((c) => c.token), ["{{steps.c1.body}}"]);
+
+    // 3. Downstream action.send_email: shows schema-aware Google Sheets item chips + loop.index
+    const emailChips = buildVariableChips(nodes, "m1", edges, []);
+    assert.deepEqual(
+      emailChips.map((c) => c.token),
+      [
+        "{{item.name}}",
+        "{{item.email}}",
+        "{{item.company}}",
+        "{{item.role}}",
+        "{{item.shareLink}}",
+        "{{loop.index}}"
+      ]
+    );
+
+    // 4. Collapses 10 repeated loop child runs into one expandable group
+    const entries = [
+      { key: "k0", nodeId: "t1", nodeType: "trigger.schedule", status: "COMPLETED", durationMs: 5 },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        key: `mail-${idx}`,
+        nodeId: "m1",
+        nodeType: "action.send_email",
+        status: "COMPLETED",
+        durationMs: 12
+      })),
+      { key: "kl", nodeId: "l1", nodeType: "logic.loop", status: "COMPLETED", durationMs: 125 }
+    ];
+    const grouped = groupTimelineEntries(entries);
+    assert.equal(grouped.length, 3);
+    assert.equal(grouped[0].kind, "single");
+    assert.equal(grouped[1].kind, "group");
+    assert.equal(grouped[1].count, 10);
+    assert.equal(grouped[1].completedCount, 10);
+    assert.equal(grouped[1].totalDurationMs, 120);
+    assert.equal(grouped[2].kind, "single");
+  });
+});
+
+describe("API client 429 resilience, dedupe & auth-logout guard", () => {
+  it("parses Retry-After and computes exponential backoff with jitter", async () => {
+    const { parseRetryAfterMs, computeBackoffDelayMs } = await import(
+      "../../../apps/web/src/lib/api.js"
+    );
+
+    assert.equal(parseRetryAfterMs("3"), 3000);
+    assert.equal(parseRetryAfterMs("120"), 30000);
+    assert.equal(parseRetryAfterMs("bad-value"), null);
+    assert.equal(computeBackoffDelayMs(0, null, () => 0), 1000);
+    assert.equal(computeBackoffDelayMs(2, null, () => 0.5), 4200);
+    assert.equal(computeBackoffDelayMs(3, 2500, () => 0), 2500);
+  });
+
+  it("never logs out on 429/503, coalesces refresh + GETs, and debounces rate-limit toasts", async () => {
+    const api = await import("../../../apps/web/src/lib/api.js");
+    const origFetch = globalThis.fetch;
+    let authFailures = 0;
+    let toastCount = 0;
+    api.resetRateLimitToastDebounce();
+    api.setAuthFailureHandler(() => authFailures++);
+    api.setRateLimitHandler(() => toastCount++);
+    api.setAccessToken("tok-initial");
+
+    try {
+      // 1. 429 on /auth/refresh throws ApiError(429) and NEVER triggers logout
+      let refreshCalls = 0;
+      globalThis.fetch = async (url) => {
+        if (url.endsWith("/auth/refresh")) {
+          refreshCalls++;
+          await new Promise((r) => setTimeout(r, 20));
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: (k) => (k.toLowerCase() === "retry-after" ? "2" : null) },
+            json: async () => ({ message: "Too many requests" })
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          headers: { get: () => null },
+          json: async () => ({ message: "Expired" })
+        };
+      };
+
+      const [r1, r2] = await Promise.allSettled([
+        api.refreshAccessToken(),
+        api.refreshAccessToken()
+      ]);
+      assert.equal(refreshCalls, 1, "Concurrent refresh calls must coalesce into 1");
+      assert.equal(r1.status, "rejected");
+      assert.equal(r1.reason.status, 429);
+      assert.equal(r2.status, "rejected");
+      assert.equal(authFailures, 0, "429 on refresh must NEVER log out");
+      assert.equal(toastCount, 1, "Debounced toast must fire once per burst");
+
+      // 2. 503 on /auth/refresh throws ApiError(503) and NEVER triggers logout
+      globalThis.fetch = async () => ({
+        ok: false,
+        status: 503,
+        headers: { get: () => null },
+        json: async () => ({ message: "Unavailable" })
+      });
+      await assert.rejects(() => api.refreshAccessToken(), (err) => err.status === 503);
+      assert.equal(authFailures, 0, "503 on refresh must NEVER log out");
+
+      // 3. Concurrent identical GETs coalesce into 1 HTTP request
+      let getCalls = 0;
+      globalThis.fetch = async () => {
+        getCalls++;
+        await new Promise((r) => setTimeout(r, 20));
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({ success: true, data: [1, 2, 3] })
+        };
+      };
+      const [g1, g2] = await Promise.all([
+        api.apiRequest("/executions?page=1&limit=20"),
+        api.apiRequest("/executions?page=1&limit=20")
+      ]);
+      assert.equal(getCalls, 1, "Concurrent GET requests must coalesce into 1");
+      assert.deepEqual(g1.data, [1, 2, 3]);
+      assert.deepEqual(g2.data, [1, 2, 3]);
+
+      // 4. Genuine 401 on /auth/refresh DOES trigger logout
+      globalThis.fetch = async (url) => {
+        if (url.endsWith("/auth/refresh")) {
+          return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) };
+        }
+        return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) };
+      };
+      await assert.rejects(
+        () => api.apiRequest("/auth/me", { dedupe: false }),
+        (err) => err.status === 401
+      );
+      assert.equal(authFailures, 1, "Genuine 401 refresh failure must trigger logout");
+    } finally {
+      globalThis.fetch = origFetch;
+      api.setAuthFailureHandler(null);
+      api.setRateLimitHandler(null);
+      api.setAccessToken(null);
+    }
   });
 });

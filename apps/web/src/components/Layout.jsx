@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
+import { setRateLimitHandler } from "../lib/api.js";
 
 export default function Layout() {
   const { user, organizations, activeOrg, role, canManageOrg, switchOrg, createOrganization, logout } =
@@ -12,6 +13,20 @@ export default function Layout() {
   const [newOrgName, setNewOrgName] = useState("");
   const [orgError, setOrgError] = useState("");
   const [creating, setCreating] = useState(false);
+  const [rateLimitNotice, setRateLimitNotice] = useState("");
+
+  useEffect(() => {
+    let dismissTimer = null;
+    setRateLimitHandler((msg) => {
+      setRateLimitNotice(msg || "Too many requests — retrying shortly");
+      if (dismissTimer) clearTimeout(dismissTimer);
+      dismissTimer = setTimeout(() => setRateLimitNotice(""), 4000);
+    });
+    return () => {
+      setRateLimitHandler(null);
+      if (dismissTimer) clearTimeout(dismissTimer);
+    };
+  }, []);
 
   const handleCreateOrg = async (e) => {
     e.preventDefault();
@@ -99,6 +114,28 @@ export default function Layout() {
       </aside>
 
       <main className={isBuilder ? "main-content builder-mode" : "main-content"}>
+        {rateLimitNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            style={{
+              position: "fixed",
+              right: 20,
+              bottom: 20,
+              zIndex: 1200,
+              background: "var(--warning-bg)",
+              color: "#92400e",
+              border: "1px solid var(--warning)",
+              borderRadius: 10,
+              padding: "10px 14px",
+              fontSize: 13,
+              fontWeight: 500,
+              boxShadow: "var(--shadow)"
+            }}
+          >
+            {rateLimitNotice}
+          </div>
+        )}
         {!activeOrg ? (
           <div className="card" style={{ maxWidth: 460, margin: "40px auto" }}>
             <h2 style={{ marginTop: 0 }}>Create your first organization</h2>

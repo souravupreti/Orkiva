@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { apiRequest } from "../lib/api.js";
+import { apiRequest, computeBackoffDelayMs } from "../lib/api.js";
 import { useAuth } from "../context/AuthContext.jsx";
+
+const BASE_POLL_MS = 4000;
 
 export default function ExecutionsPage() {
   const { activeOrg, canEditWorkflows } = useAuth();
@@ -13,6 +15,10 @@ export default function ExecutionsPage() {
   const [loading, setLoading] = useState(true);
   const [replayingId, setReplayingId] = useState(null);
   const [error, setError] = useState("");
+  const inFlightRef = useRef(false);
+  const backoffAttemptRef = useRef(0);
+  const retryAfterRef = useRef(null);
+  const abortRef = useRef(null);
 
   const handleReplay = async (execId) => {
     setError("");
@@ -29,17 +35,40 @@ export default function ExecutionsPage() {
     }
   };
 
-  const loadExecutions = useCallback(async () => {
-    setError("");
+  const loadExecutions = useCallback(async ({ silent = false } = {}) => {
+    if (inFlightRef.current && silent) return;
+    inFlightRef.current = true;
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    if (!silent) setError("");
     try {
       const params = new URLSearchParams({ page: String(page), limit: "20" });
       if (statusFilter) params.set("status", statusFilter);
-      const res = await apiRequest(`/executions?${params.toString()}`);
+      const res = await apiRequest(`/executions?${params.toString()}`, {
+        signal: controller.signal
+      });
       setExecutions(res.data || []);
       setPagination(res.pagination || { page: 1, totalPages: 1, total: 0 });
+      backoffAttemptRef.current = 0;
+      retryAfterRef.current = null;
+      setError("");
     } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (err?.status === 429) {
+        retryAfterRef.current = err.retryAfterMs || null;
+        backoffAttemptRef.current = Math.min(backoffAttemptRef.current + 1, 5);
+        return; // Single debounced toast already notifies the user
+      }
       setError(err.message);
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, [page, statusFilter]);
@@ -49,16 +78,53 @@ export default function ExecutionsPage() {
       setLoading(true);
       loadExecutions();
     }
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [activeOrg?.id, loadExecutions]);
 
-  // Auto-poll when any execution is still in-flight
+  // Non-overlapping, visibility-aware polling with 429 exponential backoff + jitter
   useEffect(() => {
     const hasActive = executions.some(
       (ex) => ex.status === "PENDING" || ex.status === "RUNNING"
     );
     if (!hasActive) return;
-    const timer = setInterval(loadExecutions, 3000);
-    return () => clearInterval(timer);
+
+    let cancelled = false;
+    let timer = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay =
+        backoffAttemptRef.current > 0
+          ? computeBackoffDelayMs(backoffAttemptRef.current - 1, retryAfterRef.current)
+          : BASE_POLL_MS;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        if (document.hidden || inFlightRef.current) {
+          scheduleNext();
+          return;
+        }
+        await loadExecutions({ silent: true });
+        scheduleNext();
+      }, delay);
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && !cancelled && !inFlightRef.current) {
+        if (timer) clearTimeout(timer);
+        loadExecutions({ silent: true }).finally(scheduleNext);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [executions, loadExecutions]);
 
   return (

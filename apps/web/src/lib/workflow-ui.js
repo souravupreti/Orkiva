@@ -250,7 +250,119 @@ export const buildPayloadFromFields = (fields = [], values = {}) => {
   return payload;
 };
 
-export const buildVariableChips = (nodes = [], currentNodeId = null) => {
+const findUpstreamNodes = (nodes = [], edges = [], targetNodeId) => {
+  if (!targetNodeId || !Array.isArray(edges) || edges.length === 0) {
+    return [];
+  }
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const incoming = new Map();
+  for (const edge of edges) {
+    if (!incoming.has(edge.target)) incoming.set(edge.target, []);
+    incoming.get(edge.target).push(edge.source);
+  }
+
+  const visited = new Set();
+  const stack = [...(incoming.get(targetNodeId) || [])];
+  const upstream = [];
+
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (visited.has(id) || id === targetNodeId) continue;
+    visited.add(id);
+    const node = byId.get(id);
+    if (node) upstream.push(node);
+    for (const parentId of incoming.get(id) || []) {
+      if (!visited.has(parentId)) stack.push(parentId);
+    }
+  }
+
+  return upstream;
+};
+
+const extractConnectorItemFields = (loopNode, nodes, connectors) => {
+  const itemsPath = String(loopNode?.data?.config?.itemsPath || "");
+  // Try matching steps.<nodeId>.* or <nodeId>.*
+  const match = itemsPath.match(/^(?:steps\.)?([a-zA-Z0-9_-]+)\./);
+  const sourceNode = match ? nodes.find((n) => n.id === match[1]) : null;
+  const slug = sourceNode?.data?.config?.slug || "";
+  const blueprint = slug ? connectors.find((c) => c.slug === slug) : null;
+
+  if (
+    slug === "google-sheets-get-rows" ||
+    blueprint?.responseTransform === "sheets_matrix_to_objects"
+  ) {
+    return ["name", "email", "company", "role", "shareLink"];
+  }
+
+  return ["name", "email"];
+};
+
+export const buildVariableChips = (
+  nodes = [],
+  currentNodeId = null,
+  edges = [],
+  connectors = []
+) => {
+  const currentNode = nodes.find((n) => n.id === currentNodeId) || null;
+  const currentType = currentNode?.data?.nodeType;
+  const upstreamNodes = findUpstreamNodes(nodes, edges, currentNodeId);
+  const upstreamLoop = upstreamNodes.find((n) => n.data?.nodeType === "logic.loop") || null;
+
+  // Inside logic.loop itself: show ONLY real upstream list sources (no generic static chips)
+  if (currentType === "logic.loop") {
+    const sourceChips = [];
+    const pool = upstreamNodes.length > 0 ? upstreamNodes : nodes.filter((n) => n.id !== currentNodeId);
+    for (const node of pool) {
+      const nt = node.data?.nodeType;
+      const nn = node.data?.name || getFriendlyNodeMeta(nt).label;
+      if (nt === "action.connector") {
+        sourceChips.push({
+          label: `${nn} Rows`,
+          token: `{{steps.${node.id}.body}}`
+        });
+      } else if (nt === "action.http_request") {
+        sourceChips.push({
+          label: `${nn} Response`,
+          token: `{{steps.${node.id}.body}}`
+        });
+      } else if (nt === "logic.merge") {
+        sourceChips.push({
+          label: `${nn} Result`,
+          token: `{{steps.${node.id}.merged}}`
+        });
+      }
+    }
+    if (sourceChips.length === 0) {
+      sourceChips.push({ label: "Trigger Items", token: "{{trigger.items}}" });
+    }
+    return sourceChips;
+  }
+
+  // Downstream of a logic.loop (e.g., action.send_email inside loop):
+  // Replace generic static chips with schema-aware {{<alias>.<field>}} & {{loop.index}} chips
+  if (upstreamLoop) {
+    const alias = upstreamLoop.data?.config?.itemAlias || "item";
+    const fields = extractConnectorItemFields(upstreamLoop, nodes, connectors);
+    const loopChips = fields.map((field) => ({
+      label: `${alias}.${field}`,
+      token: `{{${alias}.${field}}}`
+    }));
+    loopChips.push({ label: "loop.index", token: "{{loop.index}}" });
+
+    for (const node of upstreamNodes) {
+      if (node.id === upstreamLoop.id) continue;
+      if (node.data?.nodeType === "action.llm") {
+        const nn = node.data?.name || "AI";
+        loopChips.push({
+          label: `${nn} Output`,
+          token: `{{steps.${node.id}.text}}`
+        });
+      }
+    }
+    return loopChips;
+  }
+
+  // Default (non-loop) workflow chips
   const chips = [
     { label: "Customer", token: "{{trigger.customer}}" },
     { label: "Name", token: "{{trigger.body.name}}" },
@@ -268,7 +380,7 @@ export const buildVariableChips = (nodes = [], currentNodeId = null) => {
         label: `${nodeName} Output`,
         token: `{{steps.${node.id}.text}}`
       });
-    } else if (nodeType === "action.http_request") {
+    } else if (nodeType === "action.http_request" || nodeType === "action.connector") {
       chips.push({
         label: `${nodeName} Response`,
         token: `{{steps.${node.id}.body}}`
@@ -278,14 +390,173 @@ export const buildVariableChips = (nodes = [], currentNodeId = null) => {
         label: `${nodeName} Result`,
         token: `{{steps.${node.id}.merged}}`
       });
-    } else if (nodeType === "logic.loop") {
-      const alias = node.data?.config?.itemAlias || "item";
-      chips.push({ label: `Current ${alias}`, token: `{{${alias}.email}}` });
-      chips.push({ label: "Loop Index", token: "{{loop.index}}" });
     }
   }
 
   return chips;
+};
+
+// ===== Left-to-Right Auto Layout (React Flow Canvas) =====
+
+export const computeLeftToRightLayout = (
+  nodes = [],
+  edges = [],
+  triggerNodeId = ""
+) => {
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    return [];
+  }
+
+  const COLUMN_GAP = 280;
+  const ROW_GAP = 140;
+  const START_X = 80;
+  const START_Y = 100;
+
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const outgoing = new Map(nodes.map((n) => [n.id, []]));
+  const indegree = new Map(nodes.map((n) => [n.id, 0]));
+
+  for (const edge of edges) {
+    if (byId.has(edge.source) && byId.has(edge.target)) {
+      outgoing.get(edge.source).push(edge.target);
+      indegree.set(edge.target, (indegree.get(edge.target) || 0) + 1);
+    }
+  }
+
+  // Assign longest-path column depth starting from trigger (or 0-indegree roots)
+  const depth = new Map();
+  const queue = [];
+  if (triggerNodeId && byId.has(triggerNodeId)) {
+    depth.set(triggerNodeId, 0);
+    queue.push(triggerNodeId);
+  }
+  for (const node of nodes) {
+    if ((indegree.get(node.id) || 0) === 0 && !depth.has(node.id)) {
+      depth.set(node.id, 0);
+      queue.push(node.id);
+    }
+  }
+
+  // Bounded BFS so even an accidentally cyclic canvas never hangs
+  let guard = 0;
+  const maxVisits = nodes.length * nodes.length + nodes.length + 10;
+  while (queue.length > 0 && guard < maxVisits) {
+    guard++;
+    const currentId = queue.shift();
+    const curDepth = depth.get(currentId) || 0;
+    for (const targetId of outgoing.get(currentId) || []) {
+      const nextDepth = curDepth + 1;
+      if (!depth.has(targetId) || nextDepth > depth.get(targetId)) {
+        depth.set(targetId, Math.min(nextDepth, nodes.length));
+        queue.push(targetId);
+      }
+    }
+  }
+
+  // Place any unreached nodes neatly in a trailing column
+  const maxReached = depth.size > 0 ? Math.max(...depth.values()) : 0;
+  for (const node of nodes) {
+    if (!depth.has(node.id)) {
+      depth.set(node.id, maxReached + 1);
+    }
+  }
+
+  const columns = new Map();
+  for (const node of nodes) {
+    const col = depth.get(node.id) || 0;
+    if (!columns.has(col)) columns.set(col, []);
+    columns.get(col).push(node);
+  }
+
+  const tallestCount = Math.max(
+    1,
+    ...Array.from(columns.values()).map((colNodes) => colNodes.length)
+  );
+  const positions = new Map();
+
+  for (const [col, colNodes] of columns.entries()) {
+    const offsetY = ((tallestCount - colNodes.length) * ROW_GAP) / 2;
+    colNodes.forEach((node, row) => {
+      positions.set(node.id, {
+        x: Math.round(START_X + col * COLUMN_GAP),
+        y: Math.round(START_Y + offsetY + row * ROW_GAP)
+      });
+    });
+  }
+
+  return nodes.map((node) => ({
+    ...node,
+    position: positions.get(node.id) || node.position
+  }));
+};
+
+// ===== Grouped Execution Timeline (collapses repeated loop steps) =====
+
+export const groupTimelineEntries = (entries = []) => {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return [];
+  }
+
+  const result = [];
+  let i = 0;
+
+  while (i < entries.length) {
+    const current = entries[i];
+    if (current.status === "SKIPPED") {
+      result.push({ kind: "single", key: current.key, entry: current });
+      i++;
+      continue;
+    }
+
+    // Group consecutive runs of the same nodeId (e.g. loop child iterations)
+    let j = i + 1;
+    while (
+      j < entries.length &&
+      entries[j].nodeId === current.nodeId &&
+      entries[j].status !== "SKIPPED"
+    ) {
+      j++;
+    }
+
+    const run = entries.slice(i, j);
+    if (run.length > 1) {
+      const completedCount = run.filter(
+        (e) => e.status === "COMPLETED" || e.status === "SUCCESS"
+      ).length;
+      const failedCount = run.filter((e) => e.status === "FAILED").length;
+      const totalDurationMs = run.reduce(
+        (sum, e) => sum + (typeof e.durationMs === "number" ? e.durationMs : 0),
+        0
+      );
+      const status =
+        failedCount > 0
+          ? "FAILED"
+          : run.some((e) => e.status === "RUNNING")
+            ? "RUNNING"
+            : completedCount === run.length
+              ? "COMPLETED"
+              : run[0].status;
+
+      result.push({
+        kind: "group",
+        key: `group-${current.nodeId}-${i}`,
+        nodeId: current.nodeId,
+        nodeType: current.nodeType,
+        count: run.length,
+        completedCount,
+        failedCount,
+        status,
+        totalDurationMs,
+        items: run
+      });
+    } else {
+      result.push({ kind: "single", key: current.key, entry: current });
+    }
+
+    i = j;
+  }
+
+  return result;
 };
 
 // ===== Admin Connector Registry UI Helpers (Phase 2) =====
