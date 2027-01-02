@@ -695,11 +695,47 @@ export const buildConnectorPayload = (form) => {
   };
 
   const rawBody = String(form.bodyTemplate ?? "").trim();
+  const contentTypeHeader = Object.entries(requestTemplate.headers).find(
+    ([k]) => k.toLowerCase() === "content-type"
+  );
+  const explicitEncoding = form.bodyEncoding;
+  const bodyEncoding =
+    explicitEncoding === "form_urlencoded" ||
+    (!explicitEncoding &&
+      contentTypeHeader &&
+      String(contentTypeHeader[1]).toLowerCase().includes("application/x-www-form-urlencoded"))
+      ? "form_urlencoded"
+      : "json";
+
+  if (bodyEncoding === "form_urlencoded") {
+    requestTemplate.bodyEncoding = "form_urlencoded";
+    if (!contentTypeHeader) {
+      requestTemplate.headers["Content-Type"] = "application/x-www-form-urlencoded";
+    }
+  } else {
+    requestTemplate.bodyEncoding = "json";
+  }
+
   if (rawBody) {
-    try {
-      requestTemplate.bodyTemplate = JSON.parse(rawBody);
-    } catch {
-      throw new Error("Body template must be valid JSON (or leave blank).");
+    if (bodyEncoding === "form_urlencoded") {
+      if (rawBody.startsWith("{") || rawBody.startsWith("[")) {
+        try {
+          requestTemplate.bodyTemplate = JSON.parse(rawBody);
+        } catch {
+          throw new Error(
+            "JSON body template is invalid. Use valid JSON or key=value&... format."
+          );
+        }
+      } else {
+        // Safely store URL-encoded key=value&... string as-is without failing JSON.parse
+        requestTemplate.bodyTemplate = rawBody;
+      }
+    } else {
+      try {
+        requestTemplate.bodyTemplate = JSON.parse(rawBody);
+      } catch {
+        throw new Error("Body template must be valid JSON (or leave blank).");
+      }
     }
   }
 

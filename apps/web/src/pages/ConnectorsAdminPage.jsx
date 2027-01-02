@@ -20,8 +20,45 @@ const AUTH_HELP_TEXT = {
     'Users pick an encrypted Vault credential containing { "apiKey": "..." } (optional "headerName" or "queryParam").',
   bearer:
     'Users pick an encrypted Vault credential containing { "token": "..." } or { "accessToken": "..." } (sent as Authorization: Bearer).',
+  http_basic:
+    'Users pick an encrypted Vault credential containing { "username": "...", "password": "..." } or { "accountSid": "...", "authToken": "..." } (sent as Authorization: Basic).',
   oauth2:
     'Users pick an encrypted Vault credential containing { "accessToken": "..." } (sent as Authorization: Bearer).'
+};
+
+const syncContentTypeHeader = (headers = [], encoding = "json") => {
+  const target =
+    encoding === "form_urlencoded"
+      ? "application/x-www-form-urlencoded"
+      : "application/json";
+  let found = false;
+  const next = headers.map((row) => {
+    if (String(row?.key || "").trim().toLowerCase() === "content-type") {
+      found = true;
+      return { ...row, key: row.key || "Content-Type", value: target };
+    }
+    return row;
+  });
+  if (!found) {
+    next.push({ key: "Content-Type", value: target });
+  }
+  return next;
+};
+
+const detectBodyEncoding = (requestTemplate = {}) => {
+  if (requestTemplate?.bodyEncoding === "form_urlencoded") {
+    return "form_urlencoded";
+  }
+  const headers = requestTemplate?.headers || {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (
+      k.toLowerCase() === "content-type" &&
+      String(v || "").toLowerCase().includes("application/x-www-form-urlencoded")
+    ) {
+      return "form_urlencoded";
+    }
+  }
+  return "json";
 };
 
 const emptyForm = () => ({
@@ -36,6 +73,7 @@ const emptyForm = () => ({
   url: "",
   headers: [],
   query: [],
+  bodyEncoding: "json",
   bodyTemplate: "",
   responseTransform: "json"
 });
@@ -61,9 +99,12 @@ const connectorToForm = (conn) => ({
   url: conn.requestTemplate?.url || "",
   headers: objectToKvRows(conn.requestTemplate?.headers),
   query: objectToKvRows(conn.requestTemplate?.query),
+  bodyEncoding: detectBodyEncoding(conn.requestTemplate),
   bodyTemplate:
     conn.requestTemplate?.bodyTemplate !== undefined
-      ? JSON.stringify(conn.requestTemplate.bodyTemplate, null, 2)
+      ? typeof conn.requestTemplate.bodyTemplate === "string"
+        ? conn.requestTemplate.bodyTemplate
+        : JSON.stringify(conn.requestTemplate.bodyTemplate, null, 2)
       : "",
   responseTransform: conn.responseTransform || "json"
 });
@@ -691,9 +732,16 @@ export default function ConnectorsAdminPage() {
                           <select
                             style={{ fontSize: 12.5 }}
                             value={quickCredProvider}
-                            onChange={(e) => setQuickCredProvider(e.target.value)}
+                            onChange={(e) => {
+                              const nextProv = e.target.value;
+                              setQuickCredProvider(nextProv);
+                              if (nextProv === "http_basic") {
+                                setQuickCredData('{\n  "username": "",\n  "password": ""\n}');
+                              }
+                            }}
                           >
                             <option value="http_bearer">http_bearer</option>
+                            <option value="http_basic">http_basic</option>
                             <option value="http_api_key">http_api_key</option>
                             <option value="webhook">webhook</option>
                             <option value="custom">custom</option>
@@ -779,6 +827,7 @@ export default function ConnectorsAdminPage() {
                     <option value="none">None (Public / URL-Token Webhook)</option>
                     <option value="api_key">API Key (from Vault)</option>
                     <option value="bearer">Bearer Token (from Vault)</option>
+                    <option value="http_basic">Basic Auth (from Vault)</option>
                     <option value="oauth2">OAuth2 Token (from Vault)</option>
                   </select>
                 </div>
@@ -992,17 +1041,54 @@ export default function ConnectorsAdminPage() {
               />
 
               {form.method !== "GET" && form.method !== "DELETE" && (
-                <div className="form-field">
-                  <label htmlFor="conn-body">Body Template (optional JSON)</label>
-                  <textarea
-                    id="conn-body"
-                    className="code"
-                    rows={5}
-                    value={form.bodyTemplate}
-                    onChange={(e) => patchForm({ bodyTemplate: e.target.value })}
-                    placeholder={'{\n  "text": "{{config.text}}"\n}'}
-                  />
-                </div>
+                <>
+                  <div className="form-field">
+                    <label htmlFor="conn-body-encoding">Body Encoding</label>
+                    <select
+                      id="conn-body-encoding"
+                      value={form.bodyEncoding || "json"}
+                      onChange={(e) => {
+                        const nextEncoding = e.target.value;
+                        patchForm({
+                          bodyEncoding: nextEncoding,
+                          headers: syncContentTypeHeader(form.headers, nextEncoding)
+                        });
+                      }}
+                    >
+                      <option value="json">JSON (application/json)</option>
+                      <option value="form_urlencoded">
+                        Form URL-Encoded (application/x-www-form-urlencoded)
+                      </option>
+                    </select>
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="conn-body">
+                      {form.bodyEncoding === "form_urlencoded"
+                        ? "Body Template (key=value&... or JSON object)"
+                        : "Body Template (optional JSON)"}
+                    </label>
+                    <textarea
+                      id="conn-body"
+                      className="code"
+                      rows={5}
+                      value={form.bodyTemplate}
+                      onChange={(e) => patchForm({ bodyTemplate: e.target.value })}
+                      placeholder={
+                        form.bodyEncoding === "form_urlencoded"
+                          ? 'From={{config.From}}&To={{config.To}}&Body={{config.Body}}\n\nor JSON:\n{\n  "From": "{{config.From}}",\n  "To": "{{config.To}}",\n  "Body": "{{config.Body}}"\n}'
+                          : '{\n  "text": "{{config.text}}"\n}'
+                      }
+                    />
+                    {form.bodyEncoding === "form_urlencoded" && (
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        <code>Content-Type</code> is synced to{" "}
+                        <code>application/x-www-form-urlencoded</code>. Both{" "}
+                        <code>key=value&amp;...</code> strings and JSON objects are encoded safely with{" "}
+                        <code>URLSearchParams</code>.
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
 
               <div className="form-field">

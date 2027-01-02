@@ -263,6 +263,31 @@ describe("connectorBlueprintSchema (Admin Connector Registry)", () => {
 
   it("accepts a valid connector blueprint", () => {
     assert.equal(connectorBlueprintSchema.safeParse(validBlueprint).success, true);
+
+    const basicFormBlueprint = {
+      ...validBlueprint,
+      slug: "twilio_basic_form",
+      authType: "http_basic",
+      requestTemplate: {
+        method: "POST",
+        url: "https://api.example.com/messages",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        query: {},
+        bodyEncoding: "form_urlencoded",
+        bodyTemplate: "To={{config.to}}&Body={{config.body}}"
+      }
+    };
+    assert.equal(connectorBlueprintSchema.safeParse(basicFormBlueprint).success, true);
+    assert.equal(
+      connectorBlueprintSchema.safeParse({
+        ...basicFormBlueprint,
+        requestTemplate: {
+          ...basicFormBlueprint.requestTemplate,
+          bodyEncoding: "xml_invalid"
+        }
+      }).success,
+      false
+    );
   });
 
   it("blocks SSRF/metadata/loopback URLs and unsafe headers", () => {

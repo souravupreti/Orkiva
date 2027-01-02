@@ -154,6 +154,7 @@ export const connectorRequestTemplateSchema = z.object({
     }),
   headers: safeHeaderRecordSchema,
   query: safeQueryRecordSchema,
+  bodyEncoding: z.enum(["json", "form_urlencoded"]).default("json").optional(),
   bodyTemplate: z.unknown().optional()
 });
 
@@ -183,7 +184,9 @@ const connectorBlueprintBaseSchema = z.object({
   name: z.string().trim().min(2, "Connector name must be at least 2 characters").max(100),
   description: z.string().trim().max(400).default(""),
   category: z.enum(["action", "trigger"]).default("action"),
-  authType: z.enum(["none", "api_key", "bearer", "oauth2"]).default("none"),
+  authType: z
+    .enum(["none", "api_key", "bearer", "http_basic", "oauth2"])
+    .default("none"),
   isActive: z.boolean().default(true),
   inputFields: z.array(connectorInputFieldSchema).max(30).default([]),
   requestTemplate: connectorRequestTemplateSchema,

@@ -200,12 +200,17 @@ export default function CredentialsPage() {
                       );
                     } else if (["openai", "gemini", "groq"].includes(next)) {
                       setDataText('{\n  "apiKey": ""\n}');
+                    } else if (next === "http_basic") {
+                      setDataText('{\n  "username": "",\n  "password": ""\n}');
                     } else if (next === "webhook") {
                       setDataText('{\n  "secret": ""\n}');
+                    } else if (next === "http_bearer") {
+                      setDataText('{\n  "token": ""\n}');
                     }
                   }}
                 >
                   <option value="http_bearer">http_bearer</option>
+                  <option value="http_basic">http_basic</option>
                   <option value="http_api_key">http_api_key</option>
                   <option value="openai">openai</option>
                   <option value="gemini">gemini</option>
@@ -222,6 +227,12 @@ export default function CredentialsPage() {
                     Required fields: <code>host</code>, <code>port</code>, <code>user</code>,{" "}
                     <code>pass</code> (optional <code>secure</code> boolean). For Gmail, use an
                     App Password.
+                  </div>
+                )}
+                {provider === "http_basic" && (
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    Use <code>{`{ "username": "...", "password": "..." }`}</code> or{" "}
+                    <code>{`{ "accountSid": "...", "authToken": "..." }`}</code> (e.g. Twilio).
                   </div>
                 )}
                 <textarea

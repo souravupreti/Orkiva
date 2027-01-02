@@ -2392,6 +2392,209 @@ describe("Admin Connector Registry & action.connector (Phase 1)", () => {
     assert.equal(sanitized.authToken, "[REDACTED]");
   });
 
+  it("supports authType 'http_basic' (username/password & accountSid/authToken) and bodyEncoding 'form_urlencoded'", async () => {
+    const { previewConnectorExecution } = await import("../src/nodes/connector.node.js");
+    const { sanitizeForStepLog } = await import("../src/engine/workflow-executor.js");
+    const { buildConnectorPayload } = await import("../../../apps/web/src/lib/workflow-ui.js");
+
+    const orgId = "22222222-2222-4222-8222-222222222222";
+    const credId = "11111111-1111-4111-8111-111111111111";
+    const user = "api_user_demo";
+    const pass = "super_secret_basic_pass";
+    const expectedUserPassBasic = `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+
+    const basicBlueprint = {
+      slug: "generic-basic-form",
+      name: "Generic Basic Form",
+      isActive: true,
+      authType: "http_basic",
+      inputFields: [
+        { key: "to", label: "To", type: "string", required: true },
+        { key: "message", label: "Message", type: "string", required: true }
+      ],
+      requestTemplate: {
+        method: "POST",
+        url: "https://api.example.com/v1/send",
+        headers: {},
+        query: {},
+        bodyEncoding: "form_urlencoded",
+        bodyTemplate: {
+          to: "{{config.to}}",
+          message: "{{config.message}}"
+        }
+      },
+      responseTransform: "json"
+    };
+
+    // 1. username/password + bodyEncoding: form_urlencoded auto-sets Content-Type & encodes body
+    let capturedHeaders = {};
+    let capturedBody = "";
+    const execRes = await connectorNode.execute(
+      {
+        slug: "generic-basic-form",
+        credentialId: credId,
+        config: { to: "+919999000011", message: "Hello & Welcome!" },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => basicBlueprint,
+        credentialLoader: async () => ({ data: { username: user, password: pass } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (_url, init) => {
+          capturedHeaders = init.headers;
+          capturedBody = init.body;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true, password: pass })
+          };
+        }
+      }
+    );
+
+    assert.equal(capturedHeaders.Authorization, expectedUserPassBasic);
+    assert.equal(capturedHeaders["Content-Type"], "application/x-www-form-urlencoded");
+    assert.equal(capturedBody, "to=%2B919999000011&message=Hello+%26+Welcome%21");
+    assert.equal(execRes.body.password, "[REDACTED]");
+    assert.equal(JSON.stringify(execRes).includes(pass), false);
+
+    // 2. http_basic also supports accountSid/authToken fallback
+    const sid = "AC_BASIC_TEST_SID_001";
+    const tok = "twilio_basic_auth_token_002";
+    const expectedSidTokBasic = `Basic ${Buffer.from(`${sid}:${tok}`).toString("base64")}`;
+    let sidTokAuthHeader = "";
+    await connectorNode.execute(
+      {
+        slug: "generic-basic-form",
+        credentialId: credId,
+        config: { to: "+919999000011", message: "Hi" },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => ({
+          ...basicBlueprint,
+          requestTemplate: {
+            ...basicBlueprint.requestTemplate,
+            bodyTemplate: "to={{config.to}}&message={{config.message}}"
+          }
+        }),
+        credentialLoader: async () => ({ data: { accountSid: sid, authToken: tok } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (_url, init) => {
+          sidTokAuthHeader = init.headers.Authorization;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true })
+          };
+        }
+      }
+    );
+    assert.equal(sidTokAuthHeader, expectedSidTokBasic);
+
+    // 3. Dry-run preview masks Authorization & password
+    const dryRun = await previewConnectorExecution(
+      {
+        slug: "generic-basic-form",
+        credentialId: credId,
+        config: { to: "+919999000011", message: "Preview" }
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => basicBlueprint,
+        credentialLoader: async () => ({ data: { username: user, password: pass } }),
+        urlValidator: async (u) => new URL(u)
+      }
+    );
+    assert.equal(dryRun.headers.Authorization, "[REDACTED]");
+    assert.equal(dryRun.headers["Content-Type"], "application/x-www-form-urlencoded");
+    assert.equal(dryRun.body, "to=%2B919999000011&message=Preview");
+    assert.equal(JSON.stringify(dryRun).includes(pass), false);
+
+    // 4. Missing credentials on http_basic throws clear error
+    await assert.rejects(
+      () =>
+        connectorNode.execute(
+          {
+            slug: "generic-basic-form",
+            credentialId: credId,
+            config: { to: "+919999000011", message: "Hi" },
+            timeoutMs: 5000
+          },
+          {},
+          {
+            organizationId: orgId,
+            blueprintLoader: async () => basicBlueprint,
+            credentialLoader: async () => ({ data: { token: "wrong-shape" } }),
+            urlValidator: async (u) => new URL(u)
+          }
+        ),
+      /username\/password/i
+    );
+
+    // 5. buildConnectorPayload accepts key=value&... or JSON for form_urlencoded and syncs Content-Type
+    const kvPayload = buildConnectorPayload({
+      name: "Form Connector",
+      method: "POST",
+      url: "https://api.example.com/form",
+      authType: "http_basic",
+      bodyEncoding: "form_urlencoded",
+      bodyTemplate: "From={{config.From}}&To={{config.To}}"
+    });
+    assert.equal(kvPayload.requestTemplate.bodyEncoding, "form_urlencoded");
+    assert.equal(
+      kvPayload.requestTemplate.headers["Content-Type"],
+      "application/x-www-form-urlencoded"
+    );
+    assert.equal(kvPayload.requestTemplate.bodyTemplate, "From={{config.From}}&To={{config.To}}");
+
+    const jsonFormPayload = buildConnectorPayload({
+      name: "Form JSON Connector",
+      method: "POST",
+      url: "https://api.example.com/form",
+      authType: "http_basic",
+      bodyEncoding: "form_urlencoded",
+      bodyTemplate: '{"From":"{{config.From}}","To":"{{config.To}}"}'
+    });
+    assert.deepEqual(jsonFormPayload.requestTemplate.bodyTemplate, {
+      From: "{{config.From}}",
+      To: "{{config.To}}"
+    });
+
+    assert.throws(
+      () =>
+        buildConnectorPayload({
+          name: "Strict JSON Connector",
+          method: "POST",
+          url: "https://api.example.com/json",
+          bodyEncoding: "json",
+          bodyTemplate: "From=1&To=2"
+        }),
+      /valid JSON/
+    );
+
+    // 6. sanitizeForStepLog masks password alongside authToken/accountSid/Authorization
+    const logClean = sanitizeForStepLog({
+      Authorization: expectedUserPassBasic,
+      password: pass,
+      authToken: tok,
+      accountSid: sid,
+      account_sid: sid
+    });
+    assert.equal(logClean.Authorization, "[REDACTED]");
+    assert.equal(logClean.password, "[REDACTED]");
+    assert.equal(logClean.authToken, "[REDACTED]");
+    assert.equal(logClean.accountSid, "[REDACTED]");
+    assert.equal(logClean.account_sid, "[REDACTED]");
+  });
+
   it("enforces OWNER/ADMIN RBAC guard for admin connector routes", async () => {
     const { prisma } = await import("@orkiva/database");
     const origFindUnique = prisma.organizationMember.findUnique;

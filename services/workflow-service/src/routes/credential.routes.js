@@ -19,6 +19,7 @@ const providerSchema = z.enum([
   "webhook",
   "smtp",
   "http_bearer",
+  "http_basic",
   "http_api_key",
   "openai",
   "gemini",

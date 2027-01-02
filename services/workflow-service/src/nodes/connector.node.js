@@ -62,12 +62,15 @@ const getHeaderValue = (headers, targetLower) => {
   return key ? headers[key] : undefined;
 };
 
-const applyBasicAuthIfTwilio = ({ slug, vaultData = {}, headers }) => {
+const applyBasicAuth = ({ slug, authType, vaultData = {}, headers }) => {
+  const isExplicitBasic = authType === "http_basic";
+  const hasUserPass =
+    hasNonEmptyString(vaultData.username) && hasNonEmptyString(vaultData.password);
   const hasTwilioPair =
     hasNonEmptyString(vaultData.accountSid) && hasNonEmptyString(vaultData.authToken);
   const isTwilioConnector = slug === "twilio-whatsapp-send";
 
-  if (!isTwilioConnector && !hasTwilioPair) {
+  if (!isExplicitBasic && !isTwilioConnector && !hasTwilioPair) {
     return null;
   }
 
@@ -76,23 +79,38 @@ const applyBasicAuthIfTwilio = ({ slug, vaultData = {}, headers }) => {
     return getHeaderValue(headers, "authorization");
   }
 
-  if (!hasTwilioPair) {
+  const username = hasUserPass
+    ? vaultData.username.trim()
+    : hasTwilioPair
+      ? vaultData.accountSid.trim()
+      : null;
+  const password = hasUserPass
+    ? vaultData.password.trim()
+    : hasTwilioPair
+      ? vaultData.authToken.trim()
+      : null;
+
+  if (!username || !password) {
     throw new Error(
-      'Credential is missing accountSid/authToken for Twilio Basic authentication'
+      'Credential is missing username/password (or accountSid/authToken) for Basic authentication'
     );
   }
 
-  const encoded = Buffer.from(
-    `${vaultData.accountSid.trim()}:${vaultData.authToken.trim()}`
-  ).toString("base64");
+  const encoded = Buffer.from(`${username}:${password}`).toString("base64");
   headers.Authorization = `Basic ${encoded}`;
   return encoded;
 };
 
-const serializeRequestBody = (resolvedBody, headers) => {
+const serializeRequestBody = (resolvedBody, headers, bodyEncoding) => {
   const contentType = String(getHeaderValue(headers, "content-type") || "").toLowerCase();
+  const useFormEncoding =
+    bodyEncoding === "form_urlencoded" ||
+    contentType.includes("application/x-www-form-urlencoded");
 
-  if (contentType.includes("application/x-www-form-urlencoded")) {
+  if (useFormEncoding) {
+    if (!getHeaderKey(headers, "content-type")) {
+      headers["Content-Type"] = "application/x-www-form-urlencoded";
+    }
     if (typeof resolvedBody === "string") {
       return resolvedBody;
     }
@@ -108,6 +126,10 @@ const serializeRequestBody = (resolvedBody, headers) => {
     }
   }
 
+  if (!getHeaderKey(headers, "content-type")) {
+    headers["Content-Type"] = "application/json";
+  }
+
   return typeof resolvedBody === "string"
     ? resolvedBody
     : JSON.stringify(resolvedBody);
@@ -116,6 +138,7 @@ const serializeRequestBody = (resolvedBody, headers) => {
 const SENSITIVE_PREVIEW_KEYS = new Set([
   "authorization",
   "proxy-authorization",
+  "password",
   "accountsid",
   "account_sid",
   "authtoken",
@@ -145,7 +168,13 @@ const loadVaultCredential = async ({
   const data = credential?.data ?? {};
 
   const secretCandidate =
-    data.accessToken ?? data.authToken ?? data.token ?? data.bearerToken ?? data.apiKey ?? null;
+    data.accessToken ??
+    data.authToken ??
+    data.password ??
+    data.token ??
+    data.bearerToken ??
+    data.apiKey ??
+    null;
   const secretToScrub =
     typeof secretCandidate === "string" && secretCandidate.trim()
       ? secretCandidate.trim()
@@ -160,7 +189,7 @@ const resolveAuthInjection = ({
   headers,
   urlObj
 }) => {
-  if (!authType || authType === "none") {
+  if (!authType || authType === "none" || authType === "http_basic") {
     return;
   }
 
@@ -404,8 +433,9 @@ export const previewConnectorExecution = async (
       urlObj
     });
 
-    basicAuthSecret = applyBasicAuthIfTwilio({
+    basicAuthSecret = applyBasicAuth({
       slug: blueprint.slug,
+      authType: blueprint.authType,
       vaultData,
       headers
     });
@@ -417,13 +447,19 @@ export const previewConnectorExecution = async (
     let bodyPreview = undefined;
     if (hasBody) {
       const resolvedBody = interpolateObject(template.bodyTemplate, scope);
-      if (!getHeaderKey(headers, "content-type")) {
-        headers["Content-Type"] = "application/json";
+      const isForm =
+        template.bodyEncoding === "form_urlencoded" ||
+        String(getHeaderValue(headers, "content-type") || "")
+          .toLowerCase()
+          .includes("application/x-www-form-urlencoded");
+      if (isForm) {
+        bodyPreview = serializeRequestBody(resolvedBody, headers, template.bodyEncoding);
+      } else {
+        if (!getHeaderKey(headers, "content-type")) {
+          headers["Content-Type"] = "application/json";
+        }
+        bodyPreview = resolvedBody;
       }
-      const contentType = String(getHeaderValue(headers, "content-type") || "").toLowerCase();
-      bodyPreview = contentType.includes("application/x-www-form-urlencoded")
-        ? serializeRequestBody(resolvedBody, headers)
-        : resolvedBody;
     }
 
     const extraSecrets = [secretToScrub, basicAuthSecret].filter(Boolean);
@@ -529,8 +565,9 @@ export const connectorNode = {
         urlObj
       });
 
-      basicAuthSecret = applyBasicAuthIfTwilio({
+      basicAuthSecret = applyBasicAuth({
         slug: blueprint.slug,
+        authType: blueprint.authType,
         vaultData,
         headers
       });
@@ -542,10 +579,7 @@ export const connectorNode = {
       let body;
       if (hasBody) {
         const resolvedBody = interpolateObject(template.bodyTemplate, scope);
-        if (!getHeaderKey(headers, "content-type")) {
-          headers["Content-Type"] = "application/json";
-        }
-        body = serializeRequestBody(resolvedBody, headers);
+        body = serializeRequestBody(resolvedBody, headers, template.bodyEncoding);
       }
 
       const extraSecrets = [secretToScrub, basicAuthSecret].filter(Boolean);
