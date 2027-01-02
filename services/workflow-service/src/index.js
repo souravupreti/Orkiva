@@ -18,6 +18,7 @@ import adminConnectorRoutes from "./routes/admin-connector.routes.js";
 import { authenticate } from "./middleware/auth.middleware.js";
 import { authorizeOrganization } from "./middleware/authorize-organization.js";
 import { listConnectors } from "./connectors/connector-service.js";
+import { previewConnectorExecution } from "./nodes/connector.node.js";
 
 const app = express();
 
@@ -161,6 +162,44 @@ app.get(
       });
     } catch (error) {
       next(error);
+    }
+  }
+);
+
+// Zero-side-effect dry-run preview for Connected App steps (secrets always redacted)
+app.post(
+  "/connectors/dry-run",
+  authenticate,
+  authorizeOrganization("OWNER", "ADMIN", "MEMBER"),
+  async (req, res) => {
+    try {
+      const { slug, credentialId, config, sampleContext } = req.body ?? {};
+      const preview = await previewConnectorExecution(
+        {
+          slug: typeof slug === "string" ? slug.trim() : "",
+          credentialId:
+            typeof credentialId === "string" && credentialId.trim()
+              ? credentialId.trim()
+              : undefined,
+          config: config && typeof config === "object" && !Array.isArray(config) ? config : {}
+        },
+        sampleContext && typeof sampleContext === "object" && !Array.isArray(sampleContext)
+          ? sampleContext
+          : {},
+        {
+          organizationId: req.organizationId
+        }
+      );
+
+      return res.status(200).json({
+        success: true,
+        data: preview
+      });
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: error?.message || "Dry run failed."
+      });
     }
   }
 );

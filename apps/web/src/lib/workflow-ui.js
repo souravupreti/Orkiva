@@ -279,13 +279,41 @@ const findUpstreamNodes = (nodes = [], edges = [], targetNodeId) => {
   return upstream;
 };
 
+const collectReferencedItemFields = (nodes = [], alias = "item") => {
+  const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const itemPathRegex = new RegExp(`\\b${escaped}\\.([a-zA-Z_][a-zA-Z0-9_]*)`, "g");
+  const found = new Set();
+
+  for (const node of nodes) {
+    const strings = collectTemplateStrings(node?.data?.config ?? node?.config ?? {});
+    for (const str of strings) {
+      let match;
+      itemPathRegex.lastIndex = 0;
+      while ((match = itemPathRegex.exec(str)) !== null) {
+        if (!BLOCKED_SEGMENTS.has(match[1])) {
+          found.add(match[1]);
+        }
+      }
+    }
+  }
+
+  return Array.from(found);
+};
+
 const extractConnectorItemFields = (loopNode, nodes, connectors) => {
   const itemsPath = String(loopNode?.data?.config?.itemsPath || "");
+  const alias = loopNode?.data?.config?.itemAlias || "item";
+  const referenced = collectReferencedItemFields(nodes, alias);
+
   // Try matching steps.<nodeId>.* or <nodeId>.*
   const match = itemsPath.match(/^(?:steps\.)?([a-zA-Z0-9_-]+)\./);
   const sourceNode = match ? nodes.find((n) => n.id === match[1]) : null;
   const slug = sourceNode?.data?.config?.slug || "";
   const blueprint = slug ? connectors.find((c) => c.slug === slug) : null;
+
+  if (referenced.length > 0 && (slug === "google-sheets-get-rows" || blueprint?.responseTransform === "sheets_matrix_to_objects")) {
+    return referenced;
+  }
 
   if (
     slug === "google-sheets-get-rows" ||
@@ -294,7 +322,7 @@ const extractConnectorItemFields = (loopNode, nodes, connectors) => {
     return ["name", "email", "company", "role", "shareLink"];
   }
 
-  return ["name", "email"];
+  return referenced.length > 0 ? referenced : ["name", "email"];
 };
 
 export const buildVariableChips = (
@@ -360,6 +388,48 @@ export const buildVariableChips = (
       }
     }
     return loopChips;
+  }
+
+  // Connected App without an upstream loop: show only relevant upstream step outputs
+  // and avoid stale webhook trigger chips on schedule-triggered flows.
+  if (currentType === "action.connector" && upstreamNodes.length > 0) {
+    const connChips = [];
+    const hasScheduleTrigger = upstreamNodes.some(
+      (n) => n.data?.nodeType === "trigger.schedule"
+    );
+    const hasWebhookTrigger = upstreamNodes.some(
+      (n) => n.data?.nodeType === "trigger.webhook"
+    );
+
+    if (hasWebhookTrigger || !hasScheduleTrigger) {
+      connChips.push(
+        { label: "Name", token: "{{trigger.body.name}}" },
+        { label: "Email", token: "{{trigger.body.email}}" },
+        { label: "Message", token: "{{trigger.body.message}}" }
+      );
+    }
+
+    for (const node of upstreamNodes) {
+      const nodeType = node.data?.nodeType;
+      const nodeName = node.data?.name || getFriendlyNodeMeta(nodeType).label;
+      if (nodeType === "action.llm") {
+        connChips.push({
+          label: `${nodeName} Output`,
+          token: `{{steps.${node.id}.text}}`
+        });
+      } else if (nodeType === "action.http_request" || nodeType === "action.connector") {
+        connChips.push({
+          label: `${nodeName} Response`,
+          token: `{{steps.${node.id}.body}}`
+        });
+      } else if (nodeType === "logic.merge") {
+        connChips.push({
+          label: `${nodeName} Result`,
+          token: `{{steps.${node.id}.merged}}`
+        });
+      }
+    }
+    return connChips;
   }
 
   // Default (non-loop) workflow chips

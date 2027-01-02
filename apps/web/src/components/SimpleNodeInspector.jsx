@@ -1,4 +1,8 @@
+import { useState, useEffect } from "react";
+import { Link } from "react-router-dom";
+import { apiRequest } from "../lib/api.js";
 import { getFriendlyNodeMeta } from "../lib/workflow-ui.js";
+import { getConnectorTemplateBySlug } from "../lib/connector-templates.js";
 
 function VariableChips({ chips, disabled, onInsert }) {
   if (!chips.length) return null;
@@ -43,6 +47,299 @@ const getFirstConditionRule = (condition) => {
 
   return { isSimple: false, rule: null };
 };
+
+function ConnectorInspector({
+  nodeId,
+  config,
+  chips,
+  credentials,
+  connectors,
+  canEdit,
+  meta,
+  patch
+}) {
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState(null);
+  const [dryRunError, setDryRunError] = useState("");
+
+  useEffect(() => {
+    setDryRunResult(null);
+    setDryRunError("");
+  }, [nodeId, config.slug, config.credentialId]);
+
+  const selectedSlug = config.slug || "";
+  const blueprint = connectors.find((c) => c.slug === selectedSlug) || null;
+  const templateHint = getConnectorTemplateBySlug(selectedSlug);
+  const fieldValues = config.config && typeof config.config === "object" ? config.config : {};
+  const fields = Array.isArray(blueprint?.inputFields) ? blueprint.inputFields : [];
+  const usesVaultInUrl = Boolean(
+    blueprint?.requestTemplate?.url &&
+      String(blueprint.requestTemplate.url).includes("{{vault.")
+  );
+  const needsAuth = Boolean(
+    blueprint && ((blueprint.authType && blueprint.authType !== "none") || usesVaultInUrl)
+  );
+  const expectedVaultKeys = templateHint?.vaultKeys || [];
+
+  const updateFieldValue = (key, value) => {
+    setDryRunResult(null);
+    patch({
+      config: {
+        ...fieldValues,
+        [key]: value
+      }
+    });
+  };
+
+  const handleDryRun = async () => {
+    setDryRunLoading(true);
+    setDryRunError("");
+    setDryRunResult(null);
+    try {
+      const res = await apiRequest("/connectors/dry-run", {
+        method: "POST",
+        body: {
+          slug: selectedSlug,
+          credentialId: config.credentialId || undefined,
+          config: fieldValues
+        }
+      });
+      setDryRunResult(res.data || null);
+    } catch (err) {
+      setDryRunError(err?.message || "Dry run failed.");
+    } finally {
+      setDryRunLoading(false);
+    }
+  };
+
+  return (
+    <div className="stack">
+      <div className="muted" style={{ fontSize: 12 }}>
+        {blueprint?.description || meta.summary}
+      </div>
+      <div className="form-field">
+        <label htmlFor="simple-conn-slug">App Integration</label>
+        <select
+          id="simple-conn-slug"
+          disabled={!canEdit}
+          value={selectedSlug}
+          onChange={(e) => {
+            const nextSlug = e.target.value;
+            const nextBp = connectors.find((c) => c.slug === nextSlug);
+            const nextDefaults = {};
+            if (Array.isArray(nextBp?.inputFields)) {
+              for (const f of nextBp.inputFields) {
+                if (f.defaultValue !== undefined) {
+                  nextDefaults[f.key] = f.defaultValue;
+                }
+              }
+            }
+            const nextUsesVault =
+              nextBp?.requestTemplate?.url &&
+              String(nextBp.requestTemplate.url).includes("{{vault.");
+            patch({
+              slug: nextSlug,
+              config: nextDefaults,
+              credentialId:
+                nextBp?.authType === "none" && !nextUsesVault
+                  ? undefined
+                  : config.credentialId
+            });
+          }}
+        >
+          <option value="">Choose a connected app...</option>
+          {connectors.map((conn) => (
+            <option key={conn.id || conn.slug} value={conn.slug}>
+              {conn.name}
+            </option>
+          ))}
+        </select>
+        {connectors.length === 0 && (
+          <div className="muted" style={{ fontSize: 11 }}>
+            No active connectors yet. Admins can add them under{" "}
+            <Link to="/admin/connectors">Connectors</Link>.
+          </div>
+        )}
+      </div>
+
+      {needsAuth && (
+        <div className="form-field">
+          <div className="row space-between">
+            <label htmlFor="simple-conn-cred">
+              Saved Account / Key
+              <span className="badge badge-required">Required</span>
+            </label>
+            <Link to="/credentials" style={{ fontSize: 11 }}>
+              Open Vault →
+            </Link>
+          </div>
+          <select
+            id="simple-conn-cred"
+            disabled={!canEdit}
+            value={config.credentialId || ""}
+            onChange={(e) => patch({ credentialId: e.target.value || undefined })}
+          >
+            <option value="">Choose saved key...</option>
+            {credentials.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} ({c.provider})
+              </option>
+            ))}
+          </select>
+          {expectedVaultKeys.length > 0 && (
+            <div className="muted" style={{ fontSize: 11 }}>
+              Expected Vault key{expectedVaultKeys.length > 1 ? "s" : ""}:{" "}
+              {expectedVaultKeys.map((k, i) => (
+                <span key={k}>
+                  {i > 0 ? ", " : ""}
+                  <code>{k}</code>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {fields.map((field) => {
+        const val = fieldValues[field.key] ?? "";
+        const fieldId = `simple-conn-field-${field.key}`;
+        const isMissingRequired =
+          field.required && (val === "" || val === undefined || val === null);
+
+        if (field.type === "boolean") {
+          return (
+            <label key={field.key} className="row" style={{ gap: 6, cursor: "pointer" }}>
+              <input
+                id={fieldId}
+                type="checkbox"
+                disabled={!canEdit}
+                checked={Boolean(val)}
+                onChange={(e) => updateFieldValue(field.key, e.target.checked)}
+              />
+              <span>
+                {field.label}
+                {field.required && <span className="badge badge-required">Required</span>}
+              </span>
+            </label>
+          );
+        }
+
+        return (
+          <div key={field.key} className="form-field">
+            <label htmlFor={fieldId}>
+              {field.label}
+              {field.required && (
+                <span
+                  className={`badge ${isMissingRequired ? "badge-required" : "badge-role"}`}
+                  style={{ marginLeft: 6, fontSize: 10, padding: "1px 6px" }}
+                >
+                  {isMissingRequired ? "Required" : "Filled"}
+                </span>
+              )}
+            </label>
+            <input
+              id={fieldId}
+              type={field.type === "number" ? "number" : "text"}
+              disabled={!canEdit}
+              value={val}
+              placeholder={field.placeholder || ""}
+              onChange={(e) =>
+                updateFieldValue(
+                  field.key,
+                  field.type === "number" && e.target.value !== ""
+                    ? Number(e.target.value)
+                    : e.target.value
+                )
+              }
+            />
+            {field.type !== "number" && (
+              <VariableChips
+                chips={chips}
+                disabled={!canEdit}
+                onInsert={(token) => updateFieldValue(field.key, token)}
+              />
+            )}
+          </div>
+        );
+      })}
+
+      {selectedSlug && (
+        <div
+          style={{
+            borderTop: "1px solid var(--border)",
+            paddingTop: 10,
+            display: "flex",
+            flexDirection: "column",
+            gap: 8
+          }}
+        >
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={dryRunLoading || !blueprint}
+            onClick={handleDryRun}
+          >
+            {dryRunLoading ? "Previewing..." : "Test Connection / Dry Run"}
+          </button>
+
+          {dryRunError && (
+            <div className="alert alert-error" style={{ marginBottom: 0, padding: "8px 10px", fontSize: 12 }}>
+              {dryRunError}
+            </div>
+          )}
+
+          {dryRunResult && (
+            <div className="setup-guide-box" style={{ gap: 6 }}>
+              <div className="row space-between">
+                <strong>Dry Run Preview</strong>
+                <span className="badge badge-active">Secrets Redacted</span>
+              </div>
+              <div style={{ fontSize: 11.5, wordBreak: "break-all" }}>
+                <span className="badge badge-role" style={{ marginRight: 6 }}>
+                  {dryRunResult.method}
+                </span>
+                <code>{dryRunResult.url}</code>
+              </div>
+              {dryRunResult.headers && Object.keys(dryRunResult.headers).length > 0 && (
+                <div>
+                  <div className="muted" style={{ fontSize: 11, marginBottom: 2 }}>
+                    Headers
+                  </div>
+                  <pre className="json-view" style={{ fontSize: 11, padding: 8 }}>
+                    {JSON.stringify(dryRunResult.headers, null, 2)}
+                  </pre>
+                </div>
+              )}
+              {dryRunResult.body !== undefined && (
+                <div>
+                  <div className="muted" style={{ fontSize: 11, marginBottom: 2 }}>
+                    Body Preview
+                  </div>
+                  <pre className="json-view" style={{ fontSize: 11, padding: 8 }}>
+                    {JSON.stringify(dryRunResult.body, null, 2)}
+                  </pre>
+                </div>
+              )}
+              {Array.isArray(dryRunResult.warnings) &&
+                dryRunResult.warnings.map((w, i) => (
+                  <div
+                    key={i}
+                    className="alert alert-warning"
+                    style={{ marginBottom: 0, padding: "6px 8px", fontSize: 11.5 }}
+                  >
+                    {w}
+                  </div>
+                ))}
+              <div className="muted" style={{ fontSize: 11 }}>
+                Dry run only — no message was sent and Vault secrets are redacted.
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function SimpleNodeInspector({
   node,
@@ -355,137 +652,17 @@ export default function SimpleNodeInspector({
   }
 
   if (nodeType === "action.connector") {
-    const selectedSlug = config.slug || "";
-    const blueprint = connectors.find((c) => c.slug === selectedSlug) || null;
-    const fieldValues = config.config && typeof config.config === "object" ? config.config : {};
-    const fields = Array.isArray(blueprint?.inputFields) ? blueprint.inputFields : [];
-    const needsAuth = blueprint && blueprint.authType && blueprint.authType !== "none";
-
-    const updateFieldValue = (key, value) => {
-      patch({
-        config: {
-          ...fieldValues,
-          [key]: value
-        }
-      });
-    };
-
     return (
-      <div className="stack">
-        <div className="muted" style={{ fontSize: 12 }}>
-          {blueprint?.description || meta.summary}
-        </div>
-        <div className="form-field">
-          <label htmlFor="simple-conn-slug">App Integration</label>
-          <select
-            id="simple-conn-slug"
-            disabled={!canEdit}
-            value={selectedSlug}
-            onChange={(e) => {
-              const nextSlug = e.target.value;
-              const nextBp = connectors.find((c) => c.slug === nextSlug);
-              const nextDefaults = {};
-              if (Array.isArray(nextBp?.inputFields)) {
-                for (const f of nextBp.inputFields) {
-                  if (f.defaultValue !== undefined) {
-                    nextDefaults[f.key] = f.defaultValue;
-                  }
-                }
-              }
-              patch({
-                slug: nextSlug,
-                config: nextDefaults,
-                credentialId: nextBp?.authType === "none" ? undefined : config.credentialId
-              });
-            }}
-          >
-            <option value="">Choose a connected app...</option>
-            {connectors.map((conn) => (
-              <option key={conn.id || conn.slug} value={conn.slug}>
-                {conn.name}
-              </option>
-            ))}
-          </select>
-          {connectors.length === 0 && (
-            <div className="muted" style={{ fontSize: 11 }}>
-              No active connectors yet. Admins can add them under <strong>Connectors</strong>.
-            </div>
-          )}
-        </div>
-
-        {needsAuth && (
-          <div className="form-field">
-            <label htmlFor="simple-conn-cred">Saved Account / Key</label>
-            <select
-              id="simple-conn-cred"
-              disabled={!canEdit}
-              value={config.credentialId || ""}
-              onChange={(e) => patch({ credentialId: e.target.value || undefined })}
-            >
-              <option value="">Choose saved key...</option>
-              {credentials.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.provider})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {fields.map((field) => {
-          const val = fieldValues[field.key] ?? "";
-          const fieldId = `simple-conn-field-${field.key}`;
-
-          if (field.type === "boolean") {
-            return (
-              <label key={field.key} className="row" style={{ gap: 6, cursor: "pointer" }}>
-                <input
-                  id={fieldId}
-                  type="checkbox"
-                  disabled={!canEdit}
-                  checked={Boolean(val)}
-                  onChange={(e) => updateFieldValue(field.key, e.target.checked)}
-                />
-                <span>
-                  {field.label}
-                  {field.required ? " *" : ""}
-                </span>
-              </label>
-            );
-          }
-
-          return (
-            <div key={field.key} className="form-field">
-              <label htmlFor={fieldId}>
-                {field.label}
-                {field.required ? " *" : ""}
-              </label>
-              <input
-                id={fieldId}
-                type={field.type === "number" ? "number" : "text"}
-                disabled={!canEdit}
-                value={val}
-                placeholder={field.placeholder || ""}
-                onChange={(e) =>
-                  updateFieldValue(
-                    field.key,
-                    field.type === "number" && e.target.value !== ""
-                      ? Number(e.target.value)
-                      : e.target.value
-                  )
-                }
-              />
-              {field.type !== "number" && (
-                <VariableChips
-                  chips={chips}
-                  disabled={!canEdit}
-                  onInsert={(token) => updateFieldValue(field.key, token)}
-                />
-              )}
-            </div>
-          );
-        })}
-      </div>
+      <ConnectorInspector
+        nodeId={node.id}
+        config={config}
+        chips={chips}
+        credentials={credentials}
+        connectors={connectors}
+        canEdit={canEdit}
+        meta={meta}
+        patch={patch}
+      />
     );
   }
 

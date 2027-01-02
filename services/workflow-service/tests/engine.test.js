@@ -1998,6 +1998,400 @@ describe("Admin Connector Registry & action.connector (Phase 1)", () => {
     );
   });
 
+  it("validates all built-in connector templates, URL drafts, dry-run secret redaction, and context-aware connector chips", async () => {
+    const {
+      CONNECTOR_TEMPLATES,
+      templateToConnectorForm,
+      validateConnectorUrlDraft,
+      scrubSecretsFromPreview
+    } = await import("../../../apps/web/src/lib/connector-templates.js");
+    const {
+      buildConnectorPayload,
+      buildVariableChips
+    } = await import("../../../apps/web/src/lib/workflow-ui.js");
+    const { connectorBlueprintSchema } = await import("@orkiva/shared-contracts");
+    const { previewConnectorExecution } = await import("../src/nodes/connector.node.js");
+
+    // 1. All required templates exist, prefill cleanly, and satisfy connectorBlueprintSchema
+    const slugs = CONNECTOR_TEMPLATES.map((t) => t.slug);
+    assert.ok(slugs.includes("telegram-send-message"));
+    assert.ok(slugs.includes("whatsapp-send-message"));
+    assert.ok(slugs.includes("discord-send-message"));
+    assert.ok(slugs.includes("slack-send-message"));
+    assert.ok(slugs.includes("custom_rest_action"));
+
+    for (const tpl of CONNECTOR_TEMPLATES) {
+      const form = templateToConnectorForm(tpl);
+      const payload = buildConnectorPayload(form);
+      const validated = connectorBlueprintSchema.parse(payload);
+      assert.equal(validated.slug, tpl.slug);
+      assert.ok(tpl.setupGuide?.steps?.length >= 3, `${tpl.slug} missing setup steps`);
+      assert.ok(tpl.setupGuide?.securityReminder, `${tpl.slug} missing rotation reminder`);
+      assert.ok(tpl.vaultKey, `${tpl.slug} missing vaultKey`);
+
+      const check = validateConnectorUrlDraft({
+        url: form.url,
+        authType: form.authType,
+        headers: form.headers,
+        query: form.query,
+        bodyTemplate: form.bodyTemplate,
+        inputFields: form.inputFields,
+        expectedVaultKeys: tpl.vaultKeys
+      });
+      assert.equal(check.valid, true, `${tpl.slug} URL invalid: ${check.errors.join("; ")}`);
+      assert.equal(check.warnings.length, 0, `${tpl.slug} unexpected warnings: ${check.warnings.join("; ")}`);
+    }
+
+    // 2. URL validator blocks Markdown link syntax, unmatched braces, and internal hosts
+    const mdCheck = validateConnectorUrlDraft({
+      url: "[https://api.telegram.org/bot{{vault.token}}/sendMessage](https://api.telegram.org/bot{{vault.token}}/sendMessage)",
+      authType: "none"
+    });
+    assert.equal(mdCheck.valid, false);
+    assert.match(mdCheck.errors.join(" "), /Markdown link syntax/i);
+
+    const angleCheck = validateConnectorUrlDraft({
+      url: "<https://api.telegram.org/bot{{vault.token}}/sendMessage>",
+      authType: "none"
+    });
+    assert.equal(angleCheck.valid, false);
+
+    const braceCheck = validateConnectorUrlDraft({
+      url: "https://api.telegram.org/bot{{vault.token}/sendMessage",
+      authType: "none"
+    });
+    assert.equal(braceCheck.valid, false);
+
+    const localCheck = validateConnectorUrlDraft({
+      url: "http://127.0.0.1:8080/hook",
+      authType: "none"
+    });
+    assert.equal(localCheck.valid, false);
+
+    // Warns on missing {{vault.*}} and {{config.*}}
+    const warnCheck = validateConnectorUrlDraft({
+      url: "https://api.example.com/notify",
+      authType: "none",
+      inputFields: [{ key: "text", label: "Text", required: true }]
+    });
+    assert.equal(warnCheck.valid, true);
+    assert.match(warnCheck.warnings.join(" "), /vault/i);
+    assert.match(warnCheck.warnings.join(" "), /config/i);
+
+    // 3. Preview secret redaction scrubs raw and URL-encoded tokens recursively
+    const rawSecret = "123456789:AA/Secret+Token=999";
+    const scrubbed = scrubSecretsFromPreview(
+      {
+        url: `https://api.telegram.org/bot${encodeURIComponent(rawSecret)}/sendMessage`,
+        headers: { Authorization: `Bearer ${rawSecret}` },
+        nested: { note: `token=${rawSecret}` }
+      },
+      [rawSecret]
+    );
+    assert.equal(JSON.stringify(scrubbed).includes(rawSecret), false);
+    assert.equal(JSON.stringify(scrubbed).includes(encodeURIComponent(rawSecret)), false);
+    assert.match(scrubbed.url, /\[REDACTED\]/);
+    assert.equal(scrubbed.headers.Authorization, "Bearer [REDACTED]");
+
+    // 4. previewConnectorExecution redacts ALL vault secrets and reports runtime placeholders
+    const discordTpl = CONNECTOR_TEMPLATES.find((t) => t.slug === "discord-send-message");
+    const dryRun = await previewConnectorExecution(
+      {
+        slug: discordTpl.slug,
+        credentialId: "11111111-1111-4111-8111-111111111111",
+        config: { content: "{{item.content}}", username: "Orkiva Bot" }
+      },
+      {},
+      {
+        organizationId: "22222222-2222-4222-8222-222222222222",
+        blueprintLoader: async () => discordTpl,
+        credentialLoader: async () => ({
+          data: { webhookId: "998877665544332211", token: "super_secret_discord_tok" }
+        }),
+        urlValidator: async (u) => new URL(u)
+      }
+    );
+    assert.equal(dryRun.dryRun, true);
+    assert.equal(dryRun.url, "https://discord.com/api/webhooks/[REDACTED]/[REDACTED]");
+    assert.equal(JSON.stringify(dryRun).includes("super_secret_discord_tok"), false);
+    assert.equal(JSON.stringify(dryRun).includes("998877665544332211"), false);
+    assert.ok(dryRun.warnings.some((w) => w.includes("item.content")));
+
+    // 5. Context-aware chips for action.connector hide stale webhook chips on schedule flows
+    const scheduleNodes = [
+      { id: "t1", data: { nodeType: "trigger.schedule", name: "Daily", config: {} } },
+      { id: "s1", data: { nodeType: "action.connector", name: "Sheets", config: { slug: "google-sheets-get-rows" } } },
+      { id: "c1", data: { nodeType: "action.connector", name: "Telegram", config: { slug: "telegram-send-message" } } }
+    ];
+    const scheduleEdges = [
+      { id: "e1", source: "t1", target: "s1" },
+      { id: "e2", source: "s1", target: "c1" }
+    ];
+    const scheduleChips = buildVariableChips(scheduleNodes, "c1", scheduleEdges, []);
+    assert.deepEqual(scheduleChips.map((c) => c.token), ["{{steps.s1.body}}"]);
+
+    // Inside a loop referencing item.status and item.content: returns only relevant item chips
+    const loopNodes = [
+      { id: "t1", data: { nodeType: "trigger.schedule", name: "Daily", config: {} } },
+      { id: "s1", data: { nodeType: "action.connector", name: "Sheets", config: { slug: "google-sheets-get-rows" } } },
+      { id: "l1", data: { nodeType: "logic.loop", name: "Loop", config: { itemsPath: "steps.s1.body", itemAlias: "item" } } },
+      { id: "if1", data: { nodeType: "condition.if", name: "Check", config: { condition: { type: "rule", field: "item.status", comparison: "EQUALS", value: "PENDING" } } } },
+      { id: "tg1", data: { nodeType: "action.connector", name: "Telegram", config: { slug: "telegram-send-message", config: { text: "{{item.content}}" } } } }
+    ];
+    const loopEdges = [
+      { id: "e1", source: "t1", target: "s1" },
+      { id: "e2", source: "s1", target: "l1" },
+      { id: "e3", source: "l1", target: "if1" },
+      { id: "e4", source: "if1", target: "tg1" }
+    ];
+    const tgChips = buildVariableChips(loopNodes, "tg1", loopEdges, []);
+    assert.deepEqual(tgChips.map((c) => c.token), [
+      "{{item.status}}",
+      "{{item.content}}",
+      "{{loop.index}}"
+    ]);
+  });
+
+  it("sends Basic auth + form-urlencoded body for twilio-whatsapp-send and redacts Authorization, accountSid, and authToken", async () => {
+    const { previewConnectorExecution } = await import("../src/nodes/connector.node.js");
+    const { sanitizeForStepLog } = await import("../src/engine/workflow-executor.js");
+
+    const accountSid = "AC00000000000000000000000000001234";
+    const authToken = "fake_twilio_auth_token_secret_5678";
+    const expectedBasic = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString("base64")}`;
+    const orgId = "22222222-2222-4222-8222-222222222222";
+    const credId = "11111111-1111-4111-8111-111111111111";
+
+    const twilioBlueprint = {
+      slug: "twilio-whatsapp-send",
+      name: "Twilio WhatsApp",
+      isActive: true,
+      authType: "none",
+      inputFields: [
+        { key: "To", label: "Recipient WhatsApp", type: "string", required: true },
+        { key: "From", label: "Sandbox Number", type: "string", required: true, defaultValue: "whatsapp:+14155238886" },
+        { key: "Body", label: "Message Body", type: "string", required: true }
+      ],
+      requestTemplate: {
+        method: "POST",
+        url: "https://api.twilio.com/2010-04-01/Accounts/{{vault.accountSid}}/Messages.json",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        query: {},
+        bodyTemplate: {
+          To: "{{config.To}}",
+          Body: "{{config.Body}}",
+          From: "{{config.From}}"
+        }
+      },
+      responseTransform: "json"
+    };
+
+    // 1. Outbound execution sets Authorization: Basic ... and URLSearchParams body
+    let capturedUrl = "";
+    let capturedHeaders = {};
+    let capturedBody = "";
+
+    const res = await connectorNode.execute(
+      {
+        slug: "twilio-whatsapp-send",
+        credentialId: credId,
+        config: {
+          To: "whatsapp:+919876543210",
+          Body: "Hello from Orkiva & Twilio!"
+        },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => twilioBlueprint,
+        credentialLoader: async () => ({ data: { accountSid, authToken } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (url, init) => {
+          capturedUrl = url;
+          capturedHeaders = init.headers;
+          capturedBody = init.body;
+          return {
+            ok: true,
+            status: 201,
+            headers: { get: () => "application/json" },
+            text: async () =>
+              JSON.stringify({
+                sid: "SM123456",
+                account_sid: accountSid,
+                status: "queued"
+              })
+          };
+        }
+      }
+    );
+
+    assert.equal(
+      capturedUrl,
+      `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`
+    );
+    assert.equal(capturedHeaders.Authorization, expectedBasic);
+    assert.equal(capturedHeaders["Content-Type"], "application/x-www-form-urlencoded");
+    const parsedParams = new URLSearchParams(capturedBody);
+    assert.equal(parsedParams.get("From"), "whatsapp:+14155238886");
+    assert.equal(parsedParams.get("To"), "whatsapp:+919876543210");
+    assert.equal(parsedParams.get("Body"), "Hello from Orkiva & Twilio!");
+    assert.equal(res.ok, true);
+    assert.equal(res.body.account_sid, "[REDACTED]");
+    assert.equal(JSON.stringify(res).includes(accountSid), false);
+    assert.equal(JSON.stringify(res).includes(authToken), false);
+
+    // 2. Also attaches Basic auth for any connector whose Vault has accountSid + authToken
+    let genericAuthHeader = "";
+    await connectorNode.execute(
+      {
+        slug: "custom-twilio-status",
+        credentialId: credId,
+        config: {},
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => ({
+          slug: "custom-twilio-status",
+          isActive: true,
+          authType: "none",
+          inputFields: [],
+          requestTemplate: {
+            method: "GET",
+            url: "https://api.twilio.com/2010-04-01/Accounts/{{vault.accountSid}}.json",
+            headers: {},
+            query: {}
+          },
+          responseTransform: "json"
+        }),
+        credentialLoader: async () => ({ data: { accountSid, authToken } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (_url, init) => {
+          genericAuthHeader = init.headers.Authorization;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true })
+          };
+        }
+      }
+    );
+    assert.equal(genericAuthHeader, expectedBasic);
+
+    // 3. Respects explicitly provided Authorization header
+    let preservedAuth = "";
+    await connectorNode.execute(
+      {
+        slug: "twilio-whatsapp-send",
+        credentialId: credId,
+        config: { To: "whatsapp:+919876543210", Body: "Test" },
+        timeoutMs: 5000
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => ({
+          ...twilioBlueprint,
+          requestTemplate: {
+            ...twilioBlueprint.requestTemplate,
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Authorization: "Basic CUSTOM_OVERRIDE"
+            }
+          }
+        }),
+        credentialLoader: async () => ({ data: { accountSid, authToken } }),
+        urlValidator: async (u) => new URL(u),
+        fetchImpl: async (_url, init) => {
+          preservedAuth = init.headers.Authorization;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            text: async () => JSON.stringify({ ok: true })
+          };
+        }
+      }
+    );
+    assert.equal(preservedAuth, "Basic CUSTOM_OVERRIDE");
+
+    // 4. Dry-run preview masks Authorization, accountSid, and authToken and shows encoded form body
+    const dryRun = await previewConnectorExecution(
+      {
+        slug: "twilio-whatsapp-send",
+        credentialId: credId,
+        config: { To: "whatsapp:+919876543210", Body: "Dry run check" }
+      },
+      {},
+      {
+        organizationId: orgId,
+        blueprintLoader: async () => twilioBlueprint,
+        credentialLoader: async () => ({ data: { accountSid, authToken } }),
+        urlValidator: async (u) => new URL(u)
+      }
+    );
+    assert.equal(dryRun.url, "https://api.twilio.com/2010-04-01/Accounts/[REDACTED]/Messages.json");
+    assert.equal(dryRun.headers.Authorization, "[REDACTED]");
+    assert.equal(
+      dryRun.body,
+      "To=whatsapp%3A%2B919876543210&Body=Dry+run+check&From=whatsapp%3A%2B14155238886"
+    );
+    assert.equal(JSON.stringify(dryRun).includes(accountSid), false);
+    assert.equal(JSON.stringify(dryRun).includes(authToken), false);
+    assert.equal(JSON.stringify(dryRun).includes(expectedBasic), false);
+
+    // 5. Error snippet redacts accountSid, authToken, and base64 Basic credential
+    await assert.rejects(
+      () =>
+        connectorNode.execute(
+          {
+            slug: "twilio-whatsapp-send",
+            credentialId: credId,
+            config: { To: "whatsapp:+919876543210", Body: "Hi" },
+            timeoutMs: 5000
+          },
+          {},
+          {
+            organizationId: orgId,
+            blueprintLoader: async () => twilioBlueprint,
+            credentialLoader: async () => ({ data: { accountSid, authToken } }),
+            urlValidator: async (u) => new URL(u),
+            fetchImpl: async () => ({
+              ok: false,
+              status: 401,
+              headers: { get: () => "application/json" },
+              text: async () =>
+                `{"message":"Auth failed for ${accountSid} / ${authToken} (${expectedBasic})"}`
+            })
+          }
+        ),
+      (err) => {
+        assert.equal(err.message.includes(accountSid), false);
+        assert.equal(err.message.includes(authToken), false);
+        assert.equal(err.message.includes(expectedBasic), false);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    // 6. Step log sanitizer masks Authorization, accountSid, account_sid, and authToken
+    const sanitized = sanitizeForStepLog({
+      headers: { Authorization: expectedBasic },
+      accountSid,
+      account_sid: accountSid,
+      authToken
+    });
+    assert.equal(sanitized.headers.Authorization, "[REDACTED]");
+    assert.equal(sanitized.accountSid, "[REDACTED]");
+    assert.equal(sanitized.account_sid, "[REDACTED]");
+    assert.equal(sanitized.authToken, "[REDACTED]");
+  });
+
   it("enforces OWNER/ADMIN RBAC guard for admin connector routes", async () => {
     const { prisma } = await import("@orkiva/database");
     const origFindUnique = prisma.organizationMember.findUnique;

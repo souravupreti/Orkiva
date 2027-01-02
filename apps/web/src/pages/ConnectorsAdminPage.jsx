@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { apiRequest } from "../lib/api.js";
 import { useAuth } from "../context/AuthContext.jsx";
 import {
@@ -6,15 +7,21 @@ import {
   objectToKvRows,
   buildConnectorPayload
 } from "../lib/workflow-ui.js";
+import {
+  CONNECTOR_TEMPLATES,
+  getConnectorTemplateBySlug,
+  templateToConnectorForm,
+  validateConnectorUrlDraft
+} from "../lib/connector-templates.js";
 
 const AUTH_HELP_TEXT = {
-  none: "No credential is required. Use this for public APIs.",
+  none: "No Authorization header injected. You can still attach a Vault credential to use {{vault.token}} in the URL (e.g. Telegram, Discord, Slack webhooks).",
   api_key:
-    "Users will pick an encrypted Vault credential containing { \"apiKey\": \"...\" } (optional \"headerName\" or \"queryParam\").",
+    'Users pick an encrypted Vault credential containing { "apiKey": "..." } (optional "headerName" or "queryParam").',
   bearer:
-    "Users will pick an encrypted Vault credential containing { \"token\": \"...\" } (sent as Authorization: Bearer).",
+    'Users pick an encrypted Vault credential containing { "token": "..." } or { "accessToken": "..." } (sent as Authorization: Bearer).',
   oauth2:
-    "Users will pick an encrypted Vault credential containing { \"accessToken\": \"...\" } (sent as Authorization: Bearer)."
+    'Users pick an encrypted Vault credential containing { "accessToken": "..." } (sent as Authorization: Bearer).'
 };
 
 const emptyForm = () => ({
@@ -107,20 +114,61 @@ function KvEditor({ label, rows, onChange, keyPlaceholder, valuePlaceholder }) {
 export default function ConnectorsAdminPage() {
   const { activeOrg, canManageOrg } = useAuth();
   const [connectors, setConnectors] = useState([]);
+  const [credentials, setCredentials] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [showTemplatePicker, setShowTemplatePicker] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState(null);
+  const [activeTemplateId, setActiveTemplateId] = useState(null);
   const [form, setForm] = useState(emptyForm);
   const [formError, setFormError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [urlCheckTriggered, setUrlCheckTriggered] = useState(false);
+
+  // Quick Vault credential shortcut state
+  const [selectedCredId, setSelectedCredId] = useState("");
+  const [showQuickCred, setShowQuickCred] = useState(false);
+  const [quickCredName, setQuickCredName] = useState("");
+  const [quickCredProvider, setQuickCredProvider] = useState("http_bearer");
+  const [quickCredData, setQuickCredData] = useState('{\n  "token": ""\n}');
+  const [quickCredError, setQuickCredError] = useState("");
+  const [quickCredSuccess, setQuickCredSuccess] = useState("");
+  const [savingCred, setSavingCred] = useState(false);
+
+  const activeTemplate = useMemo(
+    () =>
+      activeTemplateId
+        ? getConnectorTemplateBySlug(activeTemplateId)
+        : getConnectorTemplateBySlug(form.slug),
+    [activeTemplateId, form.slug]
+  );
+
+  const urlValidation = useMemo(
+    () =>
+      validateConnectorUrlDraft({
+        url: form.url,
+        authType: form.authType,
+        headers: form.headers,
+        query: form.query,
+        bodyTemplate: form.bodyTemplate,
+        inputFields: form.inputFields,
+        expectedVaultKeys: activeTemplate?.vaultKeys || []
+      }),
+    [form, activeTemplate]
+  );
 
   const load = useCallback(async (signal) => {
     setLoading(true);
     setError("");
     try {
-      const res = await apiRequest("/admin/connectors", { signal });
-      setConnectors(res.data || []);
+      const [connRes, credRes] = await Promise.all([
+        apiRequest("/admin/connectors", { signal }),
+        apiRequest("/credentials", { signal }).catch(() => ({ data: [] }))
+      ]);
+      setConnectors(connRes.data || []);
+      setCredentials(credRes.data || []);
     } catch (err) {
       if (err?.name === "AbortError" || err?.status === 429) return;
       setError(err.message);
@@ -150,17 +198,55 @@ export default function ConnectorsAdminPage() {
     );
   }
 
+  const resetQuickCred = (tpl = null) => {
+    setShowQuickCred(false);
+    setQuickCredError("");
+    setQuickCredSuccess("");
+    setQuickCredName(tpl ? `${tpl.badge} Credential` : "");
+    setQuickCredProvider(tpl?.recommendedProvider || "http_bearer");
+    setQuickCredData(JSON.stringify(tpl?.vaultSample || { token: "" }, null, 2));
+  };
+
   const openCreate = () => {
     setEditingId(null);
+    setActiveTemplateId(null);
     setForm(emptyForm());
     setFormError("");
+    setUrlCheckTriggered(false);
+    setCopiedJson(false);
+    setSelectedCredId("");
+    resetQuickCred(null);
+    setShowModal(true);
+  };
+
+  const openTemplateGallery = () => {
+    setError("");
+    setShowTemplatePicker(true);
+  };
+
+  const applyTemplate = (tpl) => {
+    setEditingId(null);
+    setActiveTemplateId(tpl.id);
+    setForm(templateToConnectorForm(tpl));
+    setFormError("");
+    setUrlCheckTriggered(false);
+    setCopiedJson(false);
+    setSelectedCredId("");
+    resetQuickCred(tpl);
+    setShowTemplatePicker(false);
     setShowModal(true);
   };
 
   const openEdit = (conn) => {
+    const matched = getConnectorTemplateBySlug(conn.slug);
     setEditingId(conn.id);
+    setActiveTemplateId(matched?.id || null);
     setForm(connectorToForm(conn));
     setFormError("");
+    setUrlCheckTriggered(false);
+    setCopiedJson(false);
+    setSelectedCredId("");
+    resetQuickCred(matched);
     setShowModal(true);
   };
 
@@ -175,9 +261,76 @@ export default function ConnectorsAdminPage() {
     }));
   };
 
+  const handleCopyTemplateJson = async () => {
+    setFormError("");
+    try {
+      const payload = buildConnectorPayload(form);
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedJson(true);
+      setTimeout(() => setCopiedJson(false), 1800);
+    } catch (err) {
+      setFormError(err.message || "Could not copy template JSON.");
+    }
+  };
+
+  const handleValidateUrl = () => {
+    setUrlCheckTriggered(true);
+    setFormError("");
+  };
+
+  const handleQuickCreateCredential = async () => {
+    setQuickCredError("");
+    setQuickCredSuccess("");
+
+    if (quickCredName.trim().length < 2) {
+      setQuickCredError("Credential name must be at least 2 characters.");
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(quickCredData);
+    } catch {
+      setQuickCredError("Credential secret data must be valid JSON.");
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Object.keys(parsed).length === 0) {
+      setQuickCredError("Provide at least one secret key (e.g. \"token\" or \"accessToken\").");
+      return;
+    }
+
+    setSavingCred(true);
+    try {
+      const res = await apiRequest("/credentials", {
+        method: "POST",
+        body: {
+          name: quickCredName.trim(),
+          provider: quickCredProvider,
+          data: parsed
+        }
+      });
+      const created = res.data;
+      setCredentials((prev) => [created, ...prev]);
+      setSelectedCredId(created.id);
+      setQuickCredSuccess(`Saved "${created.name}" to Vault for ${activeOrg?.name || "current org"}.`);
+      setShowQuickCred(false);
+    } catch (err) {
+      setQuickCredError(err.message);
+    } finally {
+      setSavingCred(false);
+    }
+  };
+
   const handleSave = async (e) => {
     e.preventDefault();
     setFormError("");
+    setUrlCheckTriggered(true);
+
+    if (!urlValidation.valid) {
+      setFormError(urlValidation.errors[0]);
+      return;
+    }
 
     let payload;
     try {
@@ -235,18 +388,25 @@ export default function ConnectorsAdminPage() {
     }
   };
 
+  const expectedVaultKeys = activeTemplate?.vaultKeys || [];
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h1>Connectors Registry</h1>
           <div className="muted">
-            Add reusable app integrations without writing code. Secrets stay in the Credentials Vault.
+            Add reusable app integrations from ready-made templates. Secrets stay encrypted in the Credentials Vault.
           </div>
         </div>
-        <button type="button" className="btn btn-primary" onClick={openCreate}>
-          + New Connector
-        </button>
+        <div className="row">
+          <button type="button" className="btn" onClick={openTemplateGallery}>
+            Start from Template
+          </button>
+          <button type="button" className="btn btn-primary" onClick={openCreate}>
+            + New Connector
+          </button>
+        </div>
       </div>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -255,7 +415,8 @@ export default function ConnectorsAdminPage() {
         <div className="card muted">Loading connectors...</div>
       ) : connectors.length === 0 ? (
         <div className="card empty-state">
-          No connector blueprints registered yet. Click <strong>+ New Connector</strong> to add one.
+          No connector blueprints registered yet. Click <strong>Start from Template</strong> or{" "}
+          <strong>+ New Connector</strong> to add one.
         </div>
       ) : (
         <div className="table-wrap">
@@ -333,17 +494,233 @@ export default function ConnectorsAdminPage() {
         </div>
       )}
 
+      {showTemplatePicker && (
+        <div className="modal-backdrop" onClick={() => setShowTemplatePicker(false)}>
+          <div
+            className="modal"
+            style={{ maxWidth: 780, maxHeight: "90vh", overflowY: "auto" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="row space-between" style={{ marginBottom: 12 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Start from Template</h3>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Choose a ready-made blueprint. Every field remains editable before saving.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowTemplatePicker(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="template-grid">
+              {CONNECTOR_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className="template-card"
+                  onClick={() => applyTemplate(tpl)}
+                >
+                  <div className="row space-between" style={{ width: "100%" }}>
+                    <span className="badge badge-role">{tpl.badge}</span>
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      auth: <code>{tpl.authType}</code>
+                    </span>
+                  </div>
+                  <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text)" }}>
+                    {tpl.name}
+                  </div>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    {tpl.description}
+                  </div>
+                  <div className="muted" style={{ fontSize: 11, marginTop: "auto" }}>
+                    Vault key{tpl.vaultKeys.length > 1 ? "s" : ""}:{" "}
+                    {tpl.vaultKeys.map((k, i) => (
+                      <span key={k}>
+                        {i > 0 ? ", " : ""}
+                        <code>{k}</code>
+                      </span>
+                    ))}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {showModal && (
         <div className="modal-backdrop" onClick={() => setShowModal(false)}>
           <div
             className="modal"
-            style={{ maxWidth: 680, maxHeight: "90vh", overflowY: "auto" }}
+            style={{ maxWidth: 740, maxHeight: "90vh", overflowY: "auto" }}
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 style={{ marginTop: 0 }}>
-              {editingId ? "Edit Connector Blueprint" : "New Connector Blueprint"}
-            </h3>
+            <div className="row space-between" style={{ marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>
+                {editingId ? "Edit Connector Blueprint" : "New Connector Blueprint"}
+              </h3>
+              <div className="row" style={{ gap: 6 }}>
+                {!editingId && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setShowModal(false);
+                      setShowTemplatePicker(true);
+                    }}
+                  >
+                    Start from Template
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleCopyTemplateJson}
+                >
+                  {copiedJson ? "Copied!" : "Copy Template JSON"}
+                </button>
+              </div>
+            </div>
+
             {formError && <div className="alert alert-error">{formError}</div>}
+
+            {activeTemplate?.setupGuide && (
+              <div className="setup-guide-box" style={{ marginBottom: 14 }}>
+                <div className="row space-between">
+                  <strong>{activeTemplate.setupGuide.title}</strong>
+                  <span className="badge badge-role">{activeTemplate.setupGuide.portalLabel}</span>
+                </div>
+                <ol>
+                  {activeTemplate.setupGuide.steps.map((step, i) => (
+                    <li key={i}>{step}</li>
+                  ))}
+                </ol>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  <strong>Permissions:</strong> {activeTemplate.setupGuide.permissions}
+                </div>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  <strong>Format:</strong> {activeTemplate.setupGuide.tokenFormat}
+                </div>
+                <div className="alert alert-warning" style={{ marginBottom: 0, padding: "8px 10px", fontSize: 12 }}>
+                  <strong>Security reminder:</strong> {activeTemplate.setupGuide.securityReminder}
+                </div>
+
+                <div
+                  style={{
+                    borderTop: "1px solid var(--border)",
+                    paddingTop: 8,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8
+                  }}
+                >
+                  <div className="row space-between">
+                    <span style={{ fontSize: 12 }}>
+                      Expected Vault secret key{expectedVaultKeys.length > 1 ? "s" : ""}:{" "}
+                      {expectedVaultKeys.map((k, i) => (
+                        <span key={k}>
+                          {i > 0 ? ", " : ""}
+                          <code>{k}</code>
+                        </span>
+                      ))}{" "}
+                      <span className="muted">
+                        (org: {activeOrg?.name || "current"}
+                        {activeOrg?.role ? ` (${activeOrg.role})` : ""})
+                      </span>
+                    </span>
+                    <Link to="/credentials" className="btn btn-sm">
+                      Open Vault →
+                    </Link>
+                  </div>
+
+                  <div className="row" style={{ gap: 8 }}>
+                    <select
+                      style={{ flex: 1, fontSize: 12.5 }}
+                      value={selectedCredId}
+                      onChange={(e) => setSelectedCredId(e.target.value)}
+                    >
+                      <option value="">Existing Vault credentials in this org...</option>
+                      {credentials.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.provider})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setQuickCredError("");
+                        setQuickCredSuccess("");
+                        if (!quickCredName && activeTemplate) {
+                          setQuickCredName(`${activeTemplate.badge} Credential`);
+                        }
+                        setShowQuickCred((prev) => !prev);
+                      }}
+                    >
+                      {showQuickCred ? "Cancel" : "+ Create Vault Credential"}
+                    </button>
+                  </div>
+
+                  {quickCredSuccess && (
+                    <div className="alert alert-success" style={{ marginBottom: 0, padding: "6px 10px", fontSize: 12 }}>
+                      {quickCredSuccess}
+                    </div>
+                  )}
+
+                  {showQuickCred && (
+                    <div className="card" style={{ padding: 10, background: "var(--surface)" }}>
+                      {quickCredError && (
+                        <div className="alert alert-error" style={{ marginBottom: 8, padding: "6px 10px", fontSize: 12 }}>
+                          {quickCredError}
+                        </div>
+                      )}
+                      <div className="stack" style={{ gap: 8 }}>
+                        <div className="row" style={{ gap: 8 }}>
+                          <input
+                            style={{ flex: 1, fontSize: 12.5 }}
+                            placeholder="Credential name"
+                            value={quickCredName}
+                            onChange={(e) => setQuickCredName(e.target.value)}
+                          />
+                          <select
+                            style={{ fontSize: 12.5 }}
+                            value={quickCredProvider}
+                            onChange={(e) => setQuickCredProvider(e.target.value)}
+                          >
+                            <option value="http_bearer">http_bearer</option>
+                            <option value="http_api_key">http_api_key</option>
+                            <option value="webhook">webhook</option>
+                            <option value="custom">custom</option>
+                          </select>
+                        </div>
+                        <textarea
+                          className="code"
+                          rows={3}
+                          value={quickCredData}
+                          onChange={(e) => setQuickCredData(e.target.value)}
+                        />
+                        <div className="row" style={{ justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={savingCred}
+                            onClick={handleQuickCreateCredential}
+                          >
+                            {savingCred ? "Encrypting..." : "Save to Vault"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             <form onSubmit={handleSave} className="stack">
               <div className="row" style={{ gap: 12 }}>
@@ -356,7 +733,7 @@ export default function ConnectorsAdminPage() {
                     maxLength={100}
                     value={form.name}
                     onChange={(e) => patchForm({ name: e.target.value })}
-                    placeholder="Google Sheets Read"
+                    placeholder="Telegram – Send Message"
                   />
                 </div>
                 <div className="form-field" style={{ flex: 1 }}>
@@ -365,7 +742,7 @@ export default function ConnectorsAdminPage() {
                     id="conn-slug"
                     value={form.slug}
                     onChange={(e) => patchForm({ slug: e.target.value })}
-                    placeholder={slugifyConnectorName(form.name) || "google_sheets_read"}
+                    placeholder={slugifyConnectorName(form.name) || "telegram-send-message"}
                   />
                 </div>
               </div>
@@ -377,7 +754,7 @@ export default function ConnectorsAdminPage() {
                   maxLength={400}
                   value={form.description}
                   onChange={(e) => patchForm({ description: e.target.value })}
-                  placeholder="Reads rows from a spreadsheet range"
+                  placeholder="Posts a message using an encrypted Vault credential"
                 />
               </div>
 
@@ -399,7 +776,7 @@ export default function ConnectorsAdminPage() {
                     value={form.authType}
                     onChange={(e) => patchForm({ authType: e.target.value })}
                   >
-                    <option value="none">None (Public API)</option>
+                    <option value="none">None (Public / URL-Token Webhook)</option>
                     <option value="api_key">API Key (from Vault)</option>
                     <option value="bearer">Bearer Token (from Vault)</option>
                     <option value="oauth2">OAuth2 Token (from Vault)</option>
@@ -463,13 +840,13 @@ export default function ConnectorsAdminPage() {
                         <div className="row" style={{ gap: 6, marginBottom: 6 }}>
                           <input
                             style={{ flex: 1 }}
-                            placeholder="Key (e.g. spreadsheetId)"
+                            placeholder="Key (e.g. chatId)"
                             value={field.key}
                             onChange={(e) => updateInputField(idx, "key", e.target.value)}
                           />
                           <input
                             style={{ flex: 1 }}
-                            placeholder="Label (e.g. Spreadsheet ID)"
+                            placeholder="Label (e.g. Chat ID)"
                             value={field.label}
                             onChange={(e) => updateInputField(idx, "label", e.target.value)}
                           />
@@ -529,8 +906,8 @@ export default function ConnectorsAdminPage() {
 
               <hr style={{ border: "none", borderTop: "1px solid var(--border)", width: "100%" }} />
 
-              <div className="row" style={{ gap: 12 }}>
-                <div className="form-field" style={{ width: 130 }}>
+              <div className="row" style={{ gap: 10, alignItems: "flex-end" }}>
+                <div className="form-field" style={{ width: 120 }}>
                   <label htmlFor="conn-method">Method</label>
                   <select
                     id="conn-method"
@@ -545,22 +922,64 @@ export default function ConnectorsAdminPage() {
                   </select>
                 </div>
                 <div className="form-field" style={{ flex: 1 }}>
-                  <label htmlFor="conn-url">Request URL</label>
+                  <label htmlFor="conn-url">Request URL (plain HTTPS, no Markdown links)</label>
                   <input
                     id="conn-url"
                     required
                     value={form.url}
-                    onChange={(e) => patchForm({ url: e.target.value })}
-                    placeholder="https://api.example.com/v1/{{config.resourceId}}"
+                    onChange={(e) => {
+                      patchForm({ url: e.target.value });
+                      setUrlCheckTriggered(false);
+                    }}
+                    placeholder="https://api.telegram.org/bot{{vault.token}}/sendMessage"
                   />
                 </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ height: 36 }}
+                  onClick={handleValidateUrl}
+                >
+                  Validate URL
+                </button>
               </div>
+
+              {(urlCheckTriggered || form.url.trim().length > 0) && (
+                <div className="stack" style={{ gap: 6 }}>
+                  {urlValidation.errors.length > 0 && (
+                    <div className="alert alert-error" style={{ marginBottom: 0, padding: "8px 12px", fontSize: 12.5 }}>
+                      {urlValidation.errors.map((errMsg, i) => (
+                        <div key={i}>{errMsg}</div>
+                      ))}
+                    </div>
+                  )}
+                  {urlValidation.valid && urlValidation.warnings.length > 0 && (
+                    <div className="alert alert-warning" style={{ marginBottom: 0, padding: "8px 12px", fontSize: 12.5 }}>
+                      {urlValidation.warnings.map((warn, i) => (
+                        <div key={i}>{warn}</div>
+                      ))}
+                    </div>
+                  )}
+                  {urlCheckTriggered && urlValidation.valid && urlValidation.warnings.length === 0 && (
+                    <div className="alert alert-success" style={{ marginBottom: 0, padding: "8px 12px", fontSize: 12.5 }}>
+                      URL looks clean. Detected placeholders:{" "}
+                      {urlValidation.placeholders.vault.length > 0
+                        ? `vault (${urlValidation.placeholders.vault.join(", ")})`
+                        : "no vault"}
+                      {" · "}
+                      {urlValidation.placeholders.config.length > 0
+                        ? `config (${urlValidation.placeholders.config.join(", ")})`
+                        : "no config"}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <KvEditor
                 label="Headers (optional)"
                 rows={form.headers}
                 onChange={(headers) => patchForm({ headers })}
-                keyPlaceholder="Header name (e.g. Accept)"
+                keyPlaceholder="Header name (e.g. Content-Type)"
                 valuePlaceholder="Value (e.g. application/json)"
               />
 
@@ -578,10 +997,10 @@ export default function ConnectorsAdminPage() {
                   <textarea
                     id="conn-body"
                     className="code"
-                    rows={4}
+                    rows={5}
                     value={form.bodyTemplate}
                     onChange={(e) => patchForm({ bodyTemplate: e.target.value })}
-                    placeholder={'{\n  "message": "{{config.text}}"\n}'}
+                    placeholder={'{\n  "text": "{{config.text}}"\n}'}
                   />
                 </div>
               )}

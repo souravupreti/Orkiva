@@ -52,6 +52,76 @@ export const applyConnectorResponseTransform = (data, transform = "json") => {
   return data;
 };
 
+const hasNonEmptyString = (val) => typeof val === "string" && val.trim().length > 0;
+
+const getHeaderKey = (headers, targetLower) =>
+  Object.keys(headers).find((k) => k.toLowerCase() === targetLower);
+
+const getHeaderValue = (headers, targetLower) => {
+  const key = getHeaderKey(headers, targetLower);
+  return key ? headers[key] : undefined;
+};
+
+const applyBasicAuthIfTwilio = ({ slug, vaultData = {}, headers }) => {
+  const hasTwilioPair =
+    hasNonEmptyString(vaultData.accountSid) && hasNonEmptyString(vaultData.authToken);
+  const isTwilioConnector = slug === "twilio-whatsapp-send";
+
+  if (!isTwilioConnector && !hasTwilioPair) {
+    return null;
+  }
+
+  // Respect an explicitly supplied Authorization header
+  if (getHeaderKey(headers, "authorization")) {
+    return getHeaderValue(headers, "authorization");
+  }
+
+  if (!hasTwilioPair) {
+    throw new Error(
+      'Credential is missing accountSid/authToken for Twilio Basic authentication'
+    );
+  }
+
+  const encoded = Buffer.from(
+    `${vaultData.accountSid.trim()}:${vaultData.authToken.trim()}`
+  ).toString("base64");
+  headers.Authorization = `Basic ${encoded}`;
+  return encoded;
+};
+
+const serializeRequestBody = (resolvedBody, headers) => {
+  const contentType = String(getHeaderValue(headers, "content-type") || "").toLowerCase();
+
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    if (typeof resolvedBody === "string") {
+      return resolvedBody;
+    }
+    if (resolvedBody && typeof resolvedBody === "object" && !Array.isArray(resolvedBody)) {
+      const params = new URLSearchParams();
+      for (const [key, val] of Object.entries(resolvedBody)) {
+        if (BLOCKED_KEYS.has(key) || val === undefined || val === null) {
+          continue;
+        }
+        params.append(key, String(val));
+      }
+      return params.toString();
+    }
+  }
+
+  return typeof resolvedBody === "string"
+    ? resolvedBody
+    : JSON.stringify(resolvedBody);
+};
+
+const SENSITIVE_PREVIEW_KEYS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "accountsid",
+  "account_sid",
+  "authtoken",
+  "auth_token"
+]);
+
 const loadVaultCredential = async ({
   authType,
   credentialId,
@@ -75,7 +145,7 @@ const loadVaultCredential = async ({
   const data = credential?.data ?? {};
 
   const secretCandidate =
-    data.accessToken ?? data.token ?? data.bearerToken ?? data.apiKey ?? null;
+    data.accessToken ?? data.authToken ?? data.token ?? data.bearerToken ?? data.apiKey ?? null;
   const secretToScrub =
     typeof secretCandidate === "string" && secretCandidate.trim()
       ? secretCandidate.trim()
@@ -180,6 +250,213 @@ const resolveConnectorConfigFields = (blueprint, rawConfig = {}) => {
   return resolved;
 };
 
+export const scrubVaultSecrets = (value, vaultData = {}, extraSecrets = null) => {
+  const candidates = new Set();
+  const extras = Array.isArray(extraSecrets)
+    ? extraSecrets
+    : extraSecrets
+      ? [extraSecrets]
+      : [];
+
+  for (const item of extras) {
+    if (typeof item === "string" && item.trim()) {
+      const trimmed = item.trim();
+      candidates.add(trimmed);
+      candidates.add(encodeURIComponent(trimmed));
+    }
+  }
+
+  if (vaultData && typeof vaultData === "object") {
+    for (const val of Object.values(vaultData)) {
+      if (typeof val === "string" && val.trim()) {
+        const trimmed = val.trim();
+        candidates.add(trimmed);
+        candidates.add(encodeURIComponent(trimmed));
+      }
+    }
+  }
+
+  const secrets = Array.from(candidates).sort((a, b) => b.length - a.length);
+
+  const scrubText = (input) => {
+    let text = String(input ?? "");
+    for (const secret of secrets) {
+      text = scrubSecret(text, secret);
+    }
+    // Also redact raw Basic/Bearer header credentials if present in text
+    text = text.replace(/\b(Basic|Bearer)\s+[A-Za-z0-9+/=._-]+/gi, "$1 [REDACTED]");
+    return text;
+  };
+
+  if (typeof value === "string") {
+    return scrubText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubVaultSecrets(item, vaultData, extraSecrets));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_PREVIEW_KEYS.has(k.toLowerCase())) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = scrubVaultSecrets(v, vaultData, extraSecrets);
+      }
+    }
+    return out;
+  }
+  return value;
+};
+
+const collectRuntimePlaceholders = (input, found = new Set()) => {
+  const pattern = /\{\{\s*([^{}]+?)\s*\}\}/g;
+  if (typeof input === "string") {
+    let match;
+    while ((match = pattern.exec(input)) !== null) {
+      const path = match[1].trim();
+      if (!path.startsWith("vault.") && !path.startsWith("config.")) {
+        found.add(path);
+      }
+    }
+  } else if (Array.isArray(input)) {
+    input.forEach((item) => collectRuntimePlaceholders(item, found));
+  } else if (input && typeof input === "object") {
+    Object.values(input).forEach((v) => collectRuntimePlaceholders(v, found));
+  }
+  return Array.from(found);
+};
+
+export const previewConnectorExecution = async (
+  config,
+  context = {},
+  runtime = {}
+) => {
+  const blueprintLoader = runtime.blueprintLoader || getActiveConnectorBySlug;
+  const credentialLoader = runtime.credentialLoader || getDecryptedCredential;
+  const validateUrl = runtime.urlValidator || assertSafeHttpUrl;
+
+  if (!config?.slug) {
+    throw new Error("Please select an app integration before running a dry run.");
+  }
+
+  const blueprint = await blueprintLoader(config.slug);
+  if (!blueprint || !blueprint.isActive) {
+    throw new Error(`Active connector blueprint not found: ${config.slug}`);
+  }
+
+  const template = blueprint.requestTemplate || {};
+  const warnings = [];
+
+  const { vaultData, secretToScrub } = await loadVaultCredential({
+    authType: blueprint.authType,
+    credentialId: config.credentialId,
+    organizationId: runtime.organizationId,
+    credentialLoader
+  });
+
+  let basicAuthSecret = null;
+
+  try {
+    const fieldValues = resolveConnectorConfigFields(blueprint, config.config);
+    const runtimePlaceholders = collectRuntimePlaceholders(fieldValues);
+    if (runtimePlaceholders.length > 0) {
+      warnings.push(
+        `Runtime placeholders (${runtimePlaceholders.join(", ")}) will be populated when the workflow executes.`
+      );
+    }
+
+    const baseScope = {
+      ...context,
+      vault: vaultData
+    };
+    const scope = {
+      ...baseScope,
+      config: interpolateObject(fieldValues, baseScope)
+    };
+
+    const rawUrl = interpolateTemplate(template.url, scope);
+    const urlObj = await validateUrl(rawUrl);
+
+    if (template.query && typeof template.query === "object") {
+      for (const [key, val] of Object.entries(template.query)) {
+        if (BLOCKED_KEYS.has(key)) continue;
+        const resolvedVal = interpolateTemplate(String(val), scope);
+        if (resolvedVal !== "") {
+          urlObj.searchParams.set(key, resolvedVal);
+        }
+      }
+    }
+
+    const headers = {};
+    if (template.headers && typeof template.headers === "object") {
+      for (const [key, val] of Object.entries(template.headers)) {
+        if (BLOCKED_KEYS.has(key) || BLOCKED_HEADER_KEYS.has(key.toLowerCase())) {
+          continue;
+        }
+        headers[key] = interpolateTemplate(String(val), scope);
+      }
+    }
+
+    resolveAuthInjection({
+      authType: blueprint.authType,
+      vaultData,
+      headers,
+      urlObj
+    });
+
+    basicAuthSecret = applyBasicAuthIfTwilio({
+      slug: blueprint.slug,
+      vaultData,
+      headers
+    });
+
+    const method = (template.method || "GET").toUpperCase();
+    const hasBody =
+      template.bodyTemplate !== undefined && method !== "GET" && method !== "DELETE";
+
+    let bodyPreview = undefined;
+    if (hasBody) {
+      const resolvedBody = interpolateObject(template.bodyTemplate, scope);
+      if (!getHeaderKey(headers, "content-type")) {
+        headers["Content-Type"] = "application/json";
+      }
+      const contentType = String(getHeaderValue(headers, "content-type") || "").toLowerCase();
+      bodyPreview = contentType.includes("application/x-www-form-urlencoded")
+        ? serializeRequestBody(resolvedBody, headers)
+        : resolvedBody;
+    }
+
+    const extraSecrets = [secretToScrub, basicAuthSecret].filter(Boolean);
+    const scrubbedUrl = scrubVaultSecrets(urlObj.toString(), vaultData, extraSecrets);
+    if (scrubbedUrl.includes("/bot/")) {
+      warnings.push(
+        "The Telegram bot token segment in the URL is empty. Check that your Vault credential contains a non-empty \"token\" key."
+      );
+    }
+
+    return {
+      ok: true,
+      dryRun: true,
+      slug: blueprint.slug,
+      name: blueprint.name,
+      authType: blueprint.authType,
+      credentialLoaded: Boolean(config.credentialId),
+      vaultKeysFound: Object.keys(vaultData),
+      method,
+      url: scrubbedUrl,
+      headers: scrubVaultSecrets(headers, vaultData, extraSecrets),
+      body:
+        bodyPreview !== undefined
+          ? scrubVaultSecrets(bodyPreview, vaultData, extraSecrets)
+          : undefined,
+      warnings
+    };
+  } catch (error) {
+    const extraSecrets = [secretToScrub, basicAuthSecret].filter(Boolean);
+    throw new Error(scrubVaultSecrets(error?.message || String(error), vaultData, extraSecrets));
+  }
+};
+
 export const connectorNode = {
   type: "action.connector",
   category: "action",
@@ -213,6 +490,8 @@ export const connectorNode = {
       ...context,
       vault: vaultData
     };
+
+    let basicAuthSecret = null;
 
     try {
       const scope = {
@@ -250,6 +529,12 @@ export const connectorNode = {
         urlObj
       });
 
+      basicAuthSecret = applyBasicAuthIfTwilio({
+        slug: blueprint.slug,
+        vaultData,
+        headers
+      });
+
       const method = (template.method || "GET").toUpperCase();
       const hasBody =
         template.bodyTemplate !== undefined && method !== "GET" && method !== "DELETE";
@@ -257,14 +542,13 @@ export const connectorNode = {
       let body;
       if (hasBody) {
         const resolvedBody = interpolateObject(template.bodyTemplate, scope);
-        body =
-          typeof resolvedBody === "string"
-            ? resolvedBody
-            : JSON.stringify(resolvedBody);
-        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+        if (!getHeaderKey(headers, "content-type")) {
           headers["Content-Type"] = "application/json";
         }
+        body = serializeRequestBody(resolvedBody, headers);
       }
+
+      const extraSecrets = [secretToScrub, basicAuthSecret].filter(Boolean);
 
       const response = await fetchImpl(urlObj.toString(), {
         method,
@@ -286,7 +570,7 @@ export const connectorNode = {
       }
 
       if (!response.ok) {
-        const snippet = scrubSecret(String(rawText), secretToScrub).slice(0, 250);
+        const snippet = scrubVaultSecrets(String(rawText), vaultData, extraSecrets).slice(0, 250);
         throw new Error(
           `Connector "${config.slug}" failed (${response.status}): ${snippet}`
         );
@@ -308,20 +592,23 @@ export const connectorNode = {
         }
       }
 
+      const scrubbedOutput = scrubVaultSecrets(transformed, vaultData, extraSecrets);
+
       return {
         slug: config.slug,
         status: response.status,
         ok: response.ok,
-        body: transformed,
-        data: transformed
+        body: scrubbedOutput,
+        data: scrubbedOutput
       };
     } catch (error) {
+      const extraSecrets = [secretToScrub, basicAuthSecret].filter(Boolean);
       if (error?.name === "TimeoutError" || error?.name === "AbortError") {
         throw new Error(
           `Connector "${config.slug}" timed out after ${config.timeoutMs || 10000}ms`
         );
       }
-      throw new Error(scrubSecret(error?.message || String(error), secretToScrub));
+      throw new Error(scrubVaultSecrets(error?.message || String(error), vaultData, extraSecrets));
     }
   }
 };
